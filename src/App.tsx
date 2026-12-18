@@ -372,22 +372,32 @@ export default function App() {
         }),
       });
 
-      const data = await response.json();
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = (await response.json()) as Record<string, unknown>;
+      } catch {
+        data = null;
+      }
       if (response.status === 402 || data?.code === 'TRIAL_EXPIRED') {
         const refreshed = await initializeLicenseState();
         setLicenseStatus(refreshed);
         setLicenseModalOpen(true);
         throw new Error(
-          data?.error ||
-            '30-day local trial has expired. Activate RungLab Premium to continue.'
+          typeof data?.error === 'string'
+            ? data.error
+            : '30-day local trial has expired. Activate RungLab Premium to continue.'
         );
       }
-      if (!response.ok) {
-        throw new Error(data?.error || `Server error (${response.status})`);
+      if (!response.ok || !data) {
+        throw new Error(
+          typeof data?.error === 'string'
+            ? data.error
+            : `Upstream service temporarily unavailable (${response.status}). Please click Retry Analysis.`
+        );
       }
 
       const parsed = {
-        ...(data as AnalysisResponse),
+        ...(data as unknown as AnalysisResponse),
         analyzedInputSha256: originalSha256,
       };
       setResultsByMode((prev) => ({
@@ -489,6 +499,7 @@ export default function App() {
             safetyGuard={safetyGuard}
             isReadOnlyGrace={licenseStatus.isReadOnlyGrace}
             onOpenLicenseModal={() => setLicenseModalOpen(true)}
+            onRetryAnalysis={handleRunAnalysis}
           />
         </main>
       </div>

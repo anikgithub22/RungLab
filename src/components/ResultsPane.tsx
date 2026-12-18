@@ -51,6 +51,7 @@ interface ResultsPaneProps {
   safetyGuard: SafetyGuardResult;
   isReadOnlyGrace?: boolean;
   onOpenLicenseModal?: () => void;
+  onRetryAnalysis?: () => void;
 }
 
 type SeverityFilter = 'All' | FindingSeverity;
@@ -93,6 +94,7 @@ export function ResultsPane({
   safetyGuard,
   isReadOnlyGrace = false,
   onOpenLicenseModal,
+  onRetryAnalysis,
 }: ResultsPaneProps) {
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('All');
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('All');
@@ -521,10 +523,25 @@ export function ResultsPane({
         {error && (
           <div
             role="alert"
-            className="p-4 rounded-lg border border-red-500/40 bg-red-500/10 text-red-200 text-xs space-y-1"
+            className="p-4 rounded-lg border border-red-500/40 bg-red-500/10 text-red-200 text-xs flex flex-wrap items-start justify-between gap-3"
           >
-            <p className="font-semibold text-red-300">Analysis Request Failed</p>
-            <p className="leading-relaxed">{error}</p>
+            <div className="space-y-1 min-w-0 flex-1">
+              <p className="font-semibold text-red-300">
+                Analysis Request Failed
+              </p>
+              <p className="leading-relaxed">{error}</p>
+            </div>
+            {onRetryAnalysis && !isReadOnlyGrace && (
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={onRetryAnalysis}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-red-400/45 bg-red-500/20 hover:bg-red-500/30 disabled:opacity-50 text-xs font-semibold text-red-100 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry Analysis</span>
+              </button>
+            )}
           </div>
         )}
 

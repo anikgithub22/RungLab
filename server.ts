@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+const FALLBACK_MODEL_NAME = 'gemini-3.5-flash-lite';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -379,26 +380,86 @@ function buildResponseSchema(mode: string) {
   };
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+export function extractErrorStatus(err: unknown): number | undefined {
+  if (typeof err === 'object' && err !== null) {
+    for (const field of ['status', 'statusCode', 'code'] as const) {
+      if (field in err) {
+        const val = Number((err as Record<string, unknown>)[field]);
+        if (Number.isInteger(val) && val >= 400 && val < 600) {
+          return val;
+        }
+      }
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const codeMatch = msg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+  if (codeMatch) {
+    return Number(codeMatch[1]);
+  }
+  if (/UNAVAILABLE|high demand|overloaded/i.test(msg)) return 503;
+  if (/RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) return 429;
+  return undefined;
+}
+
+export function isTransientGeminiError(err: unknown): boolean {
+  const status = extractErrorStatus(err);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /high demand|temporarily unavailable|overloaded|try again|unavailable|timeout|econnreset|fetch failed/i.test(
+    msg
+  );
+}
+
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2,
+  baseDelayMs = 900
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (err: unknown) {
       lastError = err;
-      const status =
-        typeof err === 'object' && err !== null && 'status' in err
-          ? Number((err as { status?: unknown }).status)
-          : undefined;
-      const retryable = status === 429 || status === 503 || status === 500;
-      if (!retryable || attempt === maxRetries) {
+      if (!isTransientGeminiError(err) || attempt === maxRetries) {
         throw err;
       }
-      const delayMs = 600 * Math.pow(2, attempt);
+      const jitter = Math.floor(Math.random() * 350);
+      const delayMs = baseDelayMs * Math.pow(2, attempt) + jitter;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
   throw lastError;
+}
+
+export async function runGeminiAnalysisWithFallback<T>(
+  invokeModel: (model: string, useThinkingLevel: boolean) => Promise<T>,
+  options?: { retryBaseDelayMs?: number }
+): Promise<{ result: T; modelUsed: string; usedFallback: boolean }> {
+  const baseDelayMs = options?.retryBaseDelayMs ?? 900;
+  try {
+    const result = await withRetry(
+      () => invokeModel(MODEL_NAME, true),
+      2,
+      baseDelayMs
+    );
+    return { result, modelUsed: MODEL_NAME, usedFallback: false };
+  } catch (primaryErr: unknown) {
+    if (!isTransientGeminiError(primaryErr)) {
+      throw primaryErr;
+    }
+    console.warn(
+      `Primary model ${MODEL_NAME} temporarily unavailable (${extractErrorStatus(primaryErr) ?? 'transient'}); falling back to ${FALLBACK_MODEL_NAME}.`
+    );
+    const result = await withRetry(
+      () => invokeModel(FALLBACK_MODEL_NAME, false),
+      1,
+      baseDelayMs
+    );
+    return { result, modelUsed: FALLBACK_MODEL_NAME, usedFallback: true };
+  }
 }
 
 const VALID_MODES = new Set([
@@ -1006,22 +1067,27 @@ app.post('/api/analyze', async (req, res) => {
           ]
         : fullTextPrompt;
 
-    const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        input: inputPayload,
-        system_instruction: BASE_SYSTEM_INSTRUCTION,
-        generation_config: {
-          thinking_level: 'medium',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: buildResponseSchema(mode),
-        },
-        stream: false,
-        store: false,
-      })
+    const { result: interaction } = await runGeminiAnalysisWithFallback(
+      (modelName, useThinkingLevel) =>
+        ai.interactions.create({
+          model: modelName,
+          input: inputPayload,
+          system_instruction: BASE_SYSTEM_INSTRUCTION,
+          ...(useThinkingLevel
+            ? {
+                generation_config: {
+                  thinking_level: 'medium',
+                },
+              }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: buildResponseSchema(mode),
+          },
+          stream: false,
+          store: false,
+        })
     );
 
     const rawOutput = interaction.output_text?.trim();
@@ -1137,16 +1203,18 @@ app.post('/api/analyze', async (req, res) => {
     });
   } catch (err: unknown) {
     console.error('RungLab /api/analyze error:', err);
-    const status =
-      typeof err === 'object' && err !== null && 'status' in err
-        ? Number((err as { status?: unknown }).status)
-        : 500;
-    const message =
+    const status = extractErrorStatus(err) ?? 500;
+    const rawMessage =
       err instanceof Error
         ? err.message
         : 'Unexpected error communicating with Gemini API.';
+    const transient = isTransientGeminiError(err);
+    const message = transient
+      ? 'Upstream Gemini model capacity is temporarily saturated (both primary and fallback models returned high demand). Please click Retry Analysis in a few seconds.'
+      : rawMessage;
     return res.status(status >= 400 && status < 600 ? status : 500).json({
       error: message,
+      retryable: transient,
     });
   }
 });
@@ -1155,8 +1223,26 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
+    });
+    // When HMR is disabled in middlewareMode, Vite 8 still injects /@vite/client
+    // and attempts an unreachable WebSocket on port 24678 behind the preview proxy.
+    // Keep all Vite style/module helpers intact while making transport connect/send no-ops.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (result?.code) {
+          const patched = result.code
+            .replace('await wsTransport.connect(handlers);', 'return;')
+            .replace('wsTransport.send(data);', 'return;');
+          res.setHeader('Content-Type', 'application/javascript');
+          return res.send(patched);
+        }
+      } catch {
+        // Fall through to standard Vite middleware
+      }
+      return next();
     });
     app.use(vite.middlewares);
   } else {
@@ -1172,4 +1258,6 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.RUNGLAB_NO_LISTEN !== '1') {
+  startServer();
+}
