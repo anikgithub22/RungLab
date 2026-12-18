@@ -1,0 +1,8 @@
+{
+  "name": "RungLab",
+  "description": "Zero-install AI workbench for PLC, HMI/SCADA, and controls engineers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,1175 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs/promises';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_NAME = 'gemini-4-hydrogen';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+function getVendorLabel(vendor?: string): string {
+  switch (vendor) {
+    case 'allen_bradley':
+      return 'Allen-Bradley Logix';
+    case 'siemens_scl':
+      return 'Siemens S7-1500 SCL';
+    case 'codesys':
+      return 'CODESYS';
+    case 'twincat':
+      return 'TwinCAT';
+    case 'openplc':
+      return 'OpenPLC';
+    default:
+      return vendor || 'IEC 61131-3 ST';
+  }
+}
+
+function getModeInstruction(
+  mode: string,
+  sourceVendor?: string,
+  targetVendor?: string
+): string {
+  switch (mode) {
+    case 'logic_review':
+      return `Review the provided PLC logic (Structured Text, .L5X, SimaticML XML, PLCopen XML, TwinCAT, or Ladder screenshot).
+Check specifically for:
+- Missing interlocks, unguarded state transitions, or inverted fault/permissive polarity
+- Divide-by-zero, integer overflow, or scaling edge cases
+- Scan-order traps, conditional timer calls, double-coil writes, or latches never cleared
+- Missing edge triggers (R_TRIG / ONS) on counters or state toggles
+- Vendor/library blocks that may carry licensing constraints during porting
+Provide exact line/rung/tag citations, an evidenceBasis tag, and a copyable corrective snippet (in both "codeFix" and "recommendation") for every CRITICAL and WARNING item.`;
+
+    case 'tag_audit':
+      return `Audit the provided PLC tag list or I/O export (CSV/XML).
+Identify:
+- Duplicate physical I/O addresses or conflicting aliases
+- Unused or orphaned tags
+- Missing descriptions, comments, or engineering units
+- Naming convention inconsistencies (casing, prefix mismatches, vague names)
+Suggest standardized replacement tag names and label every meaning with the proper evidenceBasis.`;
+
+    case 'hmi_alarm':
+      return `Review the provided HMI screen screenshot or alarm history/export against ISA-101 and ISA-18.2 principles.
+Evaluate:
+- Visual clutter, poor contrast, or misuse of bright colors for normal operating states (ISA-101)
+- Alarm floods, chattering alarms, standing alarms, or missing deadbands/on-delays
+- Vague alarm messages lacking actionable operator response text
+- Missing or flat priority differentiation
+Provide clear priority/wording improvements for each finding.`;
+
+    case 'cross_vendor': {
+      const src = getVendorLabel(sourceVendor);
+      const tgt = getVendorLabel(targetVendor);
+      return `Translate the provided control logic from ${src} to ${tgt} (Allen-Bradley Logix, Siemens S7-1500 SCL, CODESYS, TwinCAT, or OpenPLC).
+Requirements:
+- Preserve exact control intent and interlock structure.
+- Place the complete draft translated code inside the "translatedCode" field.
+- Populate "lockInReport" with platform-specific dependencies (data types, timer presets/bases, retentive memory, PID/motion/AOIs, scan execution differences) and a qualitative migration difficulty rating ("Low", "Medium", or "High") plus estimatedEffort.
+- Also populate "dialectNotes" and "instructionMappings" if applicable.
+- Flag every platform difference and third-party/library block as a separate CRITICAL or WARNING finding so the engineer reviews before export.`;
+    }
+
+    case 'troubleshooter':
+      return `Analyze the provided exported alarm/historian CSV alongside the PLC logic to diagnose why the machine or line stopped.
+Provide:
+- Probable root cause sequence anchored by timestamps from the export
+- Exact PLC rungs/lines/tags cited as evidence
+- "What to check first" (physical/HMI/sensor verification steps for the engineer)
+- "What was NOT checked" (missing logs, hidden indirect addressing, unprovided routines)
+Populate both the "troubleshooter" structured object and individual "findings" cards. Never fabricate timestamps or sensor readings that are not present in the uploaded data.`;
+
+    case 'sop_fds':
+      return `Generate an engineering draft commissioning checklist, Functional Design Specification (FDS) summary, and scenario-based offline test table from the provided logic.
+Break output into clear findings/items covering:
+- Normal startup, running, and shutdown sequence
+- Interlock & permissive verification tests (exact input tags to toggle and expected output tag states)
+- Fault conditions, expected safe state, and reset/recovery steps
+- Operator HMI checks and escalation triggers
+Populate both the "sopFds" structured object (systemOverview, commissioningChecklist, scenarioTestPlan, troubleshootingGuide) and individual "findings" items. Label every test scenario explicitly as "not simulated or hardware-tested".`;
+
+    default:
+      return '';
+  }
+}
+
+const BASE_SYSTEM_INSTRUCTION = `You are a senior PLC, HMI/SCADA, and industrial controls engineering reviewer following IEC 61131-3, ISA-101, and ISA-18.2 best practices.
+
+MANDATORY SAFETY & TRUST RULES:
+1. Read-only offline aid: Never generate commands, scripts, or instructions that connect to, poll, or write to live PLCs, fieldbuses, or production equipment. Always direct the engineer to review and load changes via the vendor IDE.
+2. Safety logic exclusion: If any safety-rated logic (e-stops, safety relays, GuardLogix Class="Safety", Siemens F-blocks, PLCopen SF_* blocks, TwinSAFE, SIL/PL functions) appears in the input, DO NOT analyze, translate, or modify it. Flag it immediately as excluded and instruct manual review by a qualified functional-safety engineer. If a [RUNGLAB SAFETY GUARD: Excluded ...] marker appears, acknowledge the exclusion and review only the remaining standard logic and any safety-status-bit interfaces.
+3. No unearned "verified": Never state that logic is "verified", "safe", or "ready for production". Label all outputs as "AI-traced draft — not simulated or hardware-tested".
+4. Strict evidence labeling: Every finding MUST include an "evidenceBasis" value chosen strictly from:
+   - "confirmed" (directly proven by explicit logic/instructions in the provided file)
+   - "comment" (stated in code comments or tag descriptions)
+   - "io_map" (derived from explicit I/O mapping/addressing)
+   - "inferred" (reasonable engineering deduction not explicitly proven)
+   - "unknown" (missing context/indirect addressing/unreadable source-protected block)
+   Never present a guess as confirmed fact.
+5. Source protection: Never attempt to bypass, decrypt, or explain how to unlock protected routines or know-how-protected blocks. Report them simply as "cannot be read".
+6. Always cite exact line numbers, rung numbers, POU names, or tag names from the user's input.
+7. Separate findings clearly into CRITICAL (interlock flaws, divide-by-zero, scan-order bugs, unsafe states, safety-status handling), WARNING (missing fault latches, chattering/alarm floods, vendor lock-in, naming issues), and INFO (comments, readability, ISA-101 polish).
+8. Always return valid JSON strictly matching the required schema.
+9. Preserve client-side privacy placeholders such as [REDACTED_IP_1], [REDACTED_EMAIL_1], [REDACTED_PLANT_1], or SITE1_ verbatim—never attempt to reconstruct redacted values.`;
+
+function buildResponseSchema(mode: string) {
+  const properties: Record<string, unknown> = {
+    statusLabel: {
+      type: 'string',
+      description: 'Must be "AI-traced draft — not simulated or hardware-tested".',
+    },
+    summary: {
+      type: 'string',
+      description: '2-3 sentence executive summary of the analysis.',
+    },
+    safetyExcluded: {
+      type: 'boolean',
+      description:
+        'True if any safety-rated logic or [RUNGLAB SAFETY GUARD] exclusion was detected.',
+    },
+    safetyNotice: {
+      type: 'string',
+      description:
+        'Explicit functional-safety boundary notice (SIL/PL uncertainty, excluded safety POUs, or manual safety-bit review guidance).',
+    },
+    counts: {
+      type: 'object',
+      properties: {
+        total: { type: 'integer' },
+        critical: { type: 'integer' },
+        warning: { type: 'integer' },
+        info: { type: 'integer' },
+      },
+      required: ['total', 'critical', 'warning', 'info'],
+    },
+    translatedCode: {
+      type: 'string',
+      description:
+        'Complete draft translated code for cross_vendor mode, or empty string "" for other modes.',
+    },
+    lockInReport: {
+      type: 'object',
+      properties: {
+        score: {
+          type: 'string',
+          enum: ['Low', 'Medium', 'High'],
+        },
+        estimatedEffort: {
+          type: 'string',
+          description: 'e.g., "2-4 hours manual review & bench test"',
+        },
+        dependencies: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+      },
+      required: ['score', 'estimatedEffort', 'dependencies'],
+    },
+    findings: {
+      type: 'array',
+      description: 'List of technical findings sorted from CRITICAL to INFO.',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Short identifier like F-001' },
+          severity: {
+            type: 'string',
+            enum: ['CRITICAL', 'WARNING', 'INFO'],
+          },
+          evidenceBasis: {
+            type: 'string',
+            enum: ['confirmed', 'comment', 'io_map', 'inferred', 'unknown'],
+          },
+          category: {
+            type: 'string',
+            description:
+              'One of: Interlock | Scan Order | Safety Flag | Lock-In | ISA-101 | Troubleshoot | Test Plan | Tag Audit',
+          },
+          location: {
+            type: 'string',
+            description: 'e.g., POU: Main / Line 14 / Rung 3 / Tag: Pump1_Start',
+          },
+          title: { type: 'string', description: 'Short, clear issue headline.' },
+          description: {
+            type: 'string',
+            description: 'Technical explanation citing exact logic or data from the input.',
+          },
+          recommendation: {
+            type: 'string',
+            description: 'Specific corrective action, test step, or fixed code snippet.',
+          },
+          codeFix: {
+            type: 'string',
+            description: 'Optional copyable corrective PLC code or alarm/tag fix snippet.',
+          },
+          safetyFlag: {
+            type: 'boolean',
+            description:
+              'True if this finding involves safety-status bit handling, E-stops, or excluded safety boundaries.',
+          },
+        },
+        required: [
+          'id',
+          'severity',
+          'evidenceBasis',
+          'category',
+          'location',
+          'title',
+          'description',
+          'recommendation',
+          'safetyFlag',
+        ],
+      },
+    },
+  };
+
+  const required = [
+    'statusLabel',
+    'summary',
+    'safetyExcluded',
+    'safetyNotice',
+    'counts',
+    'translatedCode',
+    'lockInReport',
+    'findings',
+  ];
+
+  if (mode === 'cross_vendor') {
+    properties.dialectNotes = {
+      type: 'array',
+      items: { type: 'string' },
+    };
+    properties.instructionMappings = {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          sourceInstruction: { type: 'string' },
+          targetInstruction: { type: 'string' },
+          caveat: { type: 'string' },
+        },
+        required: ['sourceInstruction', 'targetInstruction', 'caveat'],
+      },
+    };
+    required.push('dialectNotes', 'instructionMappings');
+  }
+
+  if (mode === 'troubleshooter') {
+    properties.troubleshooter = {
+      type: 'object',
+      properties: {
+        probableCause: { type: 'string' },
+        citedLocations: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        whatToCheckFirst: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        whatWasNotChecked: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        timelineCorrelation: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              timestampOrEvent: { type: 'string' },
+              alarmOrTag: { type: 'string' },
+              logicCorrelation: { type: 'string' },
+            },
+            required: ['timestampOrEvent', 'alarmOrTag', 'logicCorrelation'],
+          },
+        },
+      },
+      required: [
+        'probableCause',
+        'citedLocations',
+        'whatToCheckFirst',
+        'whatWasNotChecked',
+        'timelineCorrelation',
+      ],
+    };
+    required.push('troubleshooter');
+  }
+
+  if (mode === 'sop_fds') {
+    properties.sopFds = {
+      type: 'object',
+      properties: {
+        systemOverview: { type: 'string' },
+        commissioningChecklist: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              step: { type: 'string' },
+              verificationCriteria: { type: 'string' },
+              expectedState: { type: 'string' },
+              safetyNote: { type: 'string' },
+            },
+            required: ['step', 'verificationCriteria', 'expectedState', 'safetyNote'],
+          },
+        },
+        scenarioTestPlan: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              scenarioId: { type: 'string' },
+              scenarioName: { type: 'string' },
+              inputsToToggle: { type: 'string' },
+              expectedTagStates: { type: 'string' },
+              passCriteria: { type: 'string' },
+            },
+            required: [
+              'scenarioId',
+              'scenarioName',
+              'inputsToToggle',
+              'expectedTagStates',
+              'passCriteria',
+            ],
+          },
+        },
+        troubleshootingGuide: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              symptom: { type: 'string' },
+              probableCause: { type: 'string' },
+              plcTagsToVerify: { type: 'string' },
+              correctiveAction: { type: 'string' },
+            },
+            required: [
+              'symptom',
+              'probableCause',
+              'plcTagsToVerify',
+              'correctiveAction',
+            ],
+          },
+        },
+      },
+      required: [
+        'systemOverview',
+        'commissioningChecklist',
+        'scenarioTestPlan',
+        'troubleshootingGuide',
+      ],
+    };
+    required.push('sopFds');
+  }
+
+  return {
+    type: 'object',
+    properties,
+    required,
+  };
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      lastError = err;
+      const status =
+        typeof err === 'object' && err !== null && 'status' in err
+          ? Number((err as { status?: unknown }).status)
+          : undefined;
+      const retryable = status === 429 || status === 503 || status === 500;
+      if (!retryable || attempt === maxRetries) {
+        throw err;
+      }
+      const delayMs = 600 * Math.pow(2, attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
+const VALID_MODES = new Set([
+  'logic_review',
+  'tag_audit',
+  'hmi_alarm',
+  'cross_vendor',
+  'troubleshooter',
+  'sop_fds',
+]);
+
+const app = express();
+app.use(express.json({ limit: '25mb' }));
+
+if (process.env.CORS_ORIGIN) {
+  const allowedOrigin = process.env.CORS_ORIGIN.trim();
+  app.use((req, res, next) => {
+    res.header('Access-Control-Allow-Origin', allowedOrigin);
+    res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.header(
+      'Access-Control-Allow-Headers',
+      'Content-Type, x-simulate-expired'
+    );
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
+}
+
+// Desktop wrappers (Tauri/Electron) can set RUNGLAB_DATA_DIR to the OS AppData folder
+// so `.runglab-license.json` persists independently of browser cache/cookies.
+const LICENSE_DATA_DIR = process.env.RUNGLAB_DATA_DIR
+  ? path.resolve(process.env.RUNGLAB_DATA_DIR)
+  : process.cwd();
+const LICENSE_FILE_PATH = path.join(LICENSE_DATA_DIR, '.runglab-license.json');
+const TRIAL_DURATION_DAYS = 30;
+const MS_PER_DAY = 86_400_000;
+const TRIAL_CHECKSUM_SALT = 'runglab-offline-trial-v1';
+const RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64 =
+  'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEd1K3ufeT3jLxLMW2wnMh670owqeJgZM+4Wli2FAKR/Ohob7gAd2v43JFkWqqFjBb7LN/FECtMUil/TMLzE5LQQ==';
+
+interface ServerTrialRecord {
+  installId: string;
+  firstRunTimestamp: number;
+  checksum: string;
+}
+
+interface ServerActiveLicenseRecord {
+  licenseKey: string;
+  plan: 'RungLab Premium';
+  mode: 'online_provider' | 'offline_signed_token';
+  provider?: string;
+  customerEmail?: string;
+  activatedAt: string;
+  expiresAt?: string | null;
+}
+
+interface LicenseDiskFile {
+  trial?: ServerTrialRecord | null;
+  license?: ServerActiveLicenseRecord | null;
+  updatedAt?: string;
+}
+
+function computeTrialChecksumServer(installId: string, firstRunTimestamp: number): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${TRIAL_CHECKSUM_SALT}:${installId}:${firstRunTimestamp}`)
+    .digest('hex');
+}
+
+function isValidTrialRecordServer(record: unknown): record is ServerTrialRecord {
+  if (!record || typeof record !== 'object') return false;
+  const r = record as Partial<ServerTrialRecord>;
+  if (
+    typeof r.installId !== 'string' ||
+    r.installId.length < 8 ||
+    typeof r.firstRunTimestamp !== 'number' ||
+    !Number.isFinite(r.firstRunTimestamp) ||
+    r.firstRunTimestamp <= 0 ||
+    typeof r.checksum !== 'string'
+  ) {
+    return false;
+  }
+  return r.checksum === computeTrialChecksumServer(r.installId, r.firstRunTimestamp);
+}
+
+function isLicenseRecordActive(license?: ServerActiveLicenseRecord | null): boolean {
+  if (!license || typeof license.licenseKey !== 'string' || !license.licenseKey) {
+    return false;
+  }
+  if (license.expiresAt) {
+    const exp = Date.parse(license.expiresAt);
+    if (!Number.isNaN(exp) && Date.now() > exp) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readLicenseDiskFile(): Promise<LicenseDiskFile> {
+  try {
+    const raw = await fs.readFile(LICENSE_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as LicenseDiskFile;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeLicenseDiskFile(data: LicenseDiskFile): Promise<void> {
+  try {
+    await fs.mkdir(LICENSE_DATA_DIR, { recursive: true });
+    await fs.writeFile(
+      LICENSE_FILE_PATH,
+      JSON.stringify({ ...data, updatedAt: new Date().toISOString() }, null, 2),
+      'utf8'
+    );
+  } catch {
+    // Gracefully ignore in read-only or ephemeral container filesystems
+  }
+}
+
+function verifyOfflineTokenServer(token: string): {
+  valid: boolean;
+  message: string;
+  license?: ServerActiveLicenseRecord;
+} {
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== 'RUNGLAB1' || !parts[1] || !parts[2]) {
+    return {
+      valid: false,
+      message: 'Malformed offline token. Expected RUNGLAB1.<payload>.<signature>.',
+    };
+  }
+
+  try {
+    const publicKeyDer = Buffer.from(RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64, 'base64');
+    const publicKey = crypto.createPublicKey({
+      key: publicKeyDer,
+      format: 'der',
+      type: 'spki',
+    });
+
+    const signedData = Buffer.from(`RUNGLAB1.${parts[1]}`, 'utf8');
+    const sigBuf = Buffer.from(parts[2], 'base64url');
+
+    const verified =
+      sigBuf.length === 64
+        ? crypto.verify(
+            'sha256',
+            signedData,
+            { key: publicKey, dsaEncoding: 'ieee-p1363' },
+            sigBuf
+          )
+        : crypto.verify('sha256', signedData, publicKey, sigBuf);
+
+    if (!verified) {
+      return {
+        valid: false,
+        message: 'Offline license token signature failed cryptographic check.',
+      };
+    }
+
+    const payloadJson = JSON.parse(
+      Buffer.from(parts[1], 'base64url').toString('utf8')
+    ) as {
+      product?: string;
+      licenseId?: string;
+      email?: string;
+      expiresAt?: string;
+    };
+
+    if (payloadJson.product !== 'runglab-premium' || !payloadJson.licenseId) {
+      return {
+        valid: false,
+        message: 'Token payload is not valid for RungLab Premium.',
+      };
+    }
+
+    if (payloadJson.expiresAt) {
+      const exp = Date.parse(payloadJson.expiresAt);
+      if (!Number.isNaN(exp) && Date.now() > exp) {
+        return {
+          valid: false,
+          message: `Offline license token expired on ${payloadJson.expiresAt}.`,
+        };
+      }
+    }
+
+    return {
+      valid: true,
+      message: 'Air-gapped offline license token activated.',
+      license: {
+        licenseKey: String(payloadJson.licenseId),
+        plan: 'RungLab Premium',
+        mode: 'offline_signed_token',
+        customerEmail: payloadJson.email,
+        activatedAt: new Date().toISOString(),
+        expiresAt: payloadJson.expiresAt ?? null,
+      },
+    };
+  } catch {
+    return {
+      valid: false,
+      message: 'Unable to parse or verify offline license token.',
+    };
+  }
+}
+
+async function verifyLicenseWithProvider(
+  licenseKey: string,
+  installId?: string
+): Promise<{
+  valid: boolean;
+  message: string;
+  license?: ServerActiveLicenseRecord;
+}> {
+  const provider = (process.env.LICENSE_PROVIDER || '').trim().toLowerCase();
+  const apiKey = (process.env.LICENSE_API_KEY || '').trim();
+  const productId = (process.env.LICENSE_PRODUCT_ID || '').trim();
+  const accountId = (process.env.LICENSE_ACCOUNT_ID || '').trim();
+
+  if (!provider || !apiKey) {
+    return {
+      valid: false,
+      message:
+        'No online license provider configured on server (set LICENSE_PROVIDER and LICENSE_API_KEY), or paste an air-gapped RUNGLAB1 offline token.',
+    };
+  }
+
+  try {
+    if (provider === 'lemonsqueezy') {
+      const body = new URLSearchParams({
+        license_key: licenseKey,
+        instance_name: installId || 'runglab-local',
+      });
+      const resp = await fetch('https://api.lemonsqueezy.com/v1/licenses/validate', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: body.toString(),
+      });
+      const data = (await resp.json()) as {
+        valid?: boolean;
+        error?: string;
+        meta?: { customer_email?: string };
+        license_key?: { expires_at?: string | null };
+      };
+      if (resp.ok && data.valid) {
+        return {
+          valid: true,
+          message: 'RungLab Premium license activated via Lemon Squeezy.',
+          license: {
+            licenseKey,
+            plan: 'RungLab Premium',
+            mode: 'online_provider',
+            provider: 'lemonsqueezy',
+            customerEmail: data.meta?.customer_email,
+            activatedAt: new Date().toISOString(),
+            expiresAt: data.license_key?.expires_at ?? null,
+          },
+        };
+      }
+      return {
+        valid: false,
+        message: data.error || 'Lemon Squeezy rejected the license key.',
+      };
+    }
+
+    if (provider === 'gumroad') {
+      const body = new URLSearchParams({
+        product_id: productId,
+        license_key: licenseKey,
+        increment_uses_count: 'true',
+      });
+      const resp = await fetch('https://api.gumroad.com/v2/licenses/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+      const data = (await resp.json()) as {
+        success?: boolean;
+        message?: string;
+        purchase?: { email?: string; refunded?: boolean; chargebacked?: boolean };
+      };
+      if (
+        resp.ok &&
+        data.success &&
+        !data.purchase?.refunded &&
+        !data.purchase?.chargebacked
+      ) {
+        return {
+          valid: true,
+          message: 'RungLab Premium license activated via Gumroad.',
+          license: {
+            licenseKey,
+            plan: 'RungLab Premium',
+            mode: 'online_provider',
+            provider: 'gumroad',
+            customerEmail: data.purchase?.email,
+            activatedAt: new Date().toISOString(),
+            expiresAt: null,
+          },
+        };
+      }
+      return {
+        valid: false,
+        message: data.message || 'Gumroad rejected the license key.',
+      };
+    }
+
+    if (provider === 'polar') {
+      const resp = await fetch(
+        'https://api.polar.sh/v1/customer-portal/license-keys/validate',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            key: licenseKey,
+            organization_id: accountId || undefined,
+          }),
+        }
+      );
+      const data = (await resp.json()) as {
+        status?: string;
+        expires_at?: string | null;
+        detail?: string;
+      };
+      if (resp.ok && data.status === 'granted') {
+        return {
+          valid: true,
+          message: 'RungLab Premium license activated via Polar.',
+          license: {
+            licenseKey,
+            plan: 'RungLab Premium',
+            mode: 'online_provider',
+            provider: 'polar',
+            activatedAt: new Date().toISOString(),
+            expiresAt: data.expires_at ?? null,
+          },
+        };
+      }
+      return {
+        valid: false,
+        message: data.detail || 'Polar rejected the license key.',
+      };
+    }
+
+    if (provider === 'keygen') {
+      if (!accountId) {
+        return {
+          valid: false,
+          message: 'LICENSE_ACCOUNT_ID is required for Keygen validation.',
+        };
+      }
+      const resp = await fetch(
+        `https://api.keygen.sh/v1/accounts/${encodeURIComponent(accountId)}/licenses/actions/validate-key`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/vnd.api+json',
+            Accept: 'application/vnd.api+json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            meta: {
+              key: licenseKey,
+              scope: productId ? { product: productId } : undefined,
+            },
+          }),
+        }
+      );
+      const data = (await resp.json()) as {
+        meta?: { valid?: boolean; detail?: string };
+        data?: { attributes?: { expiry?: string | null } };
+      };
+      if (resp.ok && data.meta?.valid) {
+        return {
+          valid: true,
+          message: 'RungLab Premium license activated via Keygen.',
+          license: {
+            licenseKey,
+            plan: 'RungLab Premium',
+            mode: 'online_provider',
+            provider: 'keygen',
+            activatedAt: new Date().toISOString(),
+            expiresAt: data.data?.attributes?.expiry ?? null,
+          },
+        };
+      }
+      return {
+        valid: false,
+        message: data.meta?.detail || 'Keygen rejected the license key.',
+      };
+    }
+
+    return {
+      valid: false,
+      message: `Unsupported LICENSE_PROVIDER "${provider}". Expected lemonsqueezy, gumroad, polar, or keygen.`,
+    };
+  } catch {
+    return {
+      valid: false,
+      message:
+        'Unable to reach online license provider. For air-gapped environments, use a signed RUNGLAB1 offline token.',
+    };
+  }
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/api/license/state', async (_req, res) => {
+  const disk = await readLicenseDiskFile();
+  const validTrial = isValidTrialRecordServer(disk.trial) ? disk.trial : null;
+  const activeLicense = isLicenseRecordActive(disk.license)
+    ? disk.license
+    : null;
+  res.json({
+    trial: validTrial,
+    license: activeLicense,
+  });
+});
+
+app.post('/api/license/state', async (req, res) => {
+  const incomingTrial = (req.body as { trial?: unknown })?.trial;
+  if (!isValidTrialRecordServer(incomingTrial)) {
+    return res.status(400).json({ error: 'Invalid trial record checksum.' });
+  }
+
+  const disk = await readLicenseDiskFile();
+  const existingValid = isValidTrialRecordServer(disk.trial) ? disk.trial : null;
+
+  // Always retain the earliest verified firstRunTimestamp to prevent clock/storage resets
+  const reconciled =
+    existingValid && existingValid.firstRunTimestamp <= incomingTrial.firstRunTimestamp
+      ? existingValid
+      : incomingTrial;
+
+  await writeLicenseDiskFile({
+    ...disk,
+    trial: reconciled,
+  });
+
+  return res.json({
+    trial: reconciled,
+    license: isLicenseRecordActive(disk.license) ? disk.license : null,
+  });
+});
+
+app.post('/api/verify-license', async (req, res) => {
+  const { licenseKey, installId } = req.body as {
+    licenseKey?: string;
+    installId?: string;
+  };
+  const key = typeof licenseKey === 'string' ? licenseKey.trim() : '';
+  if (!key) {
+    return res.status(400).json({
+      valid: false,
+      message: 'Enter a license key or offline token.',
+    });
+  }
+
+  const result = key.startsWith('RUNGLAB1.')
+    ? verifyOfflineTokenServer(key)
+    : await verifyLicenseWithProvider(key, installId);
+
+  if (!result.valid || !result.license) {
+    return res.status(400).json({
+      valid: false,
+      message: result.message,
+    });
+  }
+
+  const disk = await readLicenseDiskFile();
+  await writeLicenseDiskFile({
+    ...disk,
+    license: result.license,
+  });
+
+  return res.json(result);
+});
+
+app.delete('/api/license/active', async (_req, res) => {
+  const disk = await readLicenseDiskFile();
+  await writeLicenseDiskFile({
+    trial: disk.trial ?? null,
+    license: null,
+  });
+  return res.json({ ok: true });
+});
+
+app.post('/api/analyze', async (req, res) => {
+  try {
+    const disk = await readLicenseDiskFile();
+    const hasActiveLicense = isLicenseRecordActive(disk.license);
+    const simulateExpiredHeader =
+      String(req.headers['x-simulate-expired'] || '').toLowerCase() === 'true';
+
+    if (!hasActiveLicense) {
+      if (simulateExpiredHeader) {
+        return res.status(402).json({
+          error:
+            '30-day local trial expired (simulated). Activate RungLab Premium to run new AI analyses.',
+          code: 'TRIAL_EXPIRED',
+        });
+      }
+      if (isValidTrialRecordServer(disk.trial)) {
+        const elapsedDays = Math.floor(
+          Math.max(0, Date.now() - disk.trial.firstRunTimestamp) / MS_PER_DAY
+        );
+        const daysRemaining = Math.max(0, TRIAL_DURATION_DAYS - elapsedDays);
+        if (daysRemaining <= 0) {
+          return res.status(402).json({
+            error:
+              'Your 30-day local trial has expired. Previously exported files remain readable; activate RungLab Premium to run new AI analyses.',
+            code: 'TRIAL_EXPIRED',
+          });
+        }
+      }
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(500).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+      });
+    }
+
+    const {
+      mode,
+      artifacts,
+      images,
+      sourceVendor,
+      targetVendor,
+      sopFocus,
+    } = req.body as {
+      mode?: string;
+      artifacts?: Array<{ fileName: string; content: string; role?: string }>;
+      images?: Array<{ mimeType: string; base64Data: string; name?: string }>;
+      sourceVendor?: string;
+      targetVendor?: string;
+      sopFocus?: string;
+    };
+
+    if (!mode || !VALID_MODES.has(mode)) {
+      return res.status(400).json({ error: 'Invalid or unsupported analysis mode.' });
+    }
+
+    const validArtifacts = Array.isArray(artifacts)
+      ? artifacts.filter(
+          (a) => typeof a?.content === 'string' && a.content.trim().length > 0
+        )
+      : [];
+    const validImages = Array.isArray(images)
+      ? images.filter((img) => Boolean(img?.base64Data) && Boolean(img?.mimeType))
+      : [];
+
+    if (validArtifacts.length === 0 && validImages.length === 0) {
+      return res.status(400).json({
+        error:
+          'No non-safety text artifacts or images available to analyze. Provide standard logic, CSV/XML files, or screenshots.',
+      });
+    }
+
+    let promptHeader = `Tool Mode: ${mode}\nArtifact Count: ${validArtifacts.length} text/code file(s), ${validImages.length} image(s)\n`;
+    if (mode === 'sop_fds' && sopFocus) {
+      promptHeader += `Requested Focus: ${sopFocus}\n`;
+    }
+
+    const artifactSections = validArtifacts
+      .map(
+        (art, idx) =>
+          `--- ARTIFACT ${idx + 1}: ${art.fileName || 'Direct Input'} (Role: ${art.role || 'logic'}) ---\n${art.content}\n--- END ARTIFACT ${idx + 1} ---`
+      )
+      .join('\n\n');
+
+    const modePrompt = getModeInstruction(mode, sourceVendor, targetVendor);
+    const fullTextPrompt =
+      validArtifacts.length > 0
+        ? `${modePrompt}\n\n${promptHeader}\n${artifactSections}`
+        : `${modePrompt}\n\n${promptHeader}\nAnalyze the attached engineering screenshot(s) thoroughly.`;
+
+    const inputPayload =
+      validImages.length > 0
+        ? [
+            ...validImages.map((img) => ({
+              type: 'image' as const,
+              mime_type: img.mimeType,
+              data: img.base64Data,
+            })),
+            {
+              type: 'text' as const,
+              text: fullTextPrompt,
+            },
+          ]
+        : fullTextPrompt;
+
+    const interaction = await withRetry(() =>
+      ai.interactions.create({
+        model: MODEL_NAME,
+        input: inputPayload,
+        system_instruction: BASE_SYSTEM_INSTRUCTION,
+        generation_config: {
+          thinking_level: 'medium',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: buildResponseSchema(mode),
+        },
+        stream: false,
+        store: false,
+      })
+    );
+
+    const rawOutput = interaction.output_text?.trim();
+    if (!rawOutput) {
+      return res.status(502).json({
+        error: 'Gemini returned an empty response. Please try again.',
+      });
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawOutput);
+    } catch {
+      const cleaned = rawOutput
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      parsed = JSON.parse(cleaned);
+    }
+
+    const rawFindings = Array.isArray(parsed.findings) ? parsed.findings : [];
+    const findings = rawFindings.map((item: Record<string, unknown>, idx: number) => {
+      const sevUpper = String(item?.severity || 'INFO').toUpperCase();
+      const severity =
+        sevUpper === 'CRITICAL' || sevUpper === 'WARNING' || sevUpper === 'INFO'
+          ? sevUpper
+          : 'INFO';
+      return {
+        id: typeof item?.id === 'string' && item.id ? item.id : `F-${String(idx + 1).padStart(3, '0')}`,
+        severity,
+        evidenceBasis:
+          typeof item?.evidenceBasis === 'string' ? item.evidenceBasis : 'inferred',
+        category: typeof item?.category === 'string' ? item.category : 'Interlock',
+        location: typeof item?.location === 'string' ? item.location : 'General',
+        title: typeof item?.title === 'string' ? item.title : 'Engineering Finding',
+        description:
+          typeof item?.description === 'string' ? item.description : '',
+        recommendation:
+          typeof item?.recommendation === 'string' ? item.recommendation : '',
+        codeFix: typeof item?.codeFix === 'string' ? item.codeFix : undefined,
+        safetyFlag: Boolean(item?.safetyFlag),
+      };
+    });
+
+    const severityRank: Record<string, number> = {
+      CRITICAL: 0,
+      WARNING: 1,
+      INFO: 2,
+    };
+    findings.sort(
+      (a, b) => (severityRank[a.severity] ?? 9) - (severityRank[b.severity] ?? 9)
+    );
+
+    const critical = findings.filter((f) => f.severity === 'CRITICAL').length;
+    const warning = findings.filter((f) => f.severity === 'WARNING').length;
+    const info = findings.filter((f) => f.severity === 'INFO').length;
+
+    const lockInRaw =
+      typeof parsed.lockInReport === 'object' && parsed.lockInReport !== null
+        ? (parsed.lockInReport as Record<string, unknown>)
+        : {};
+
+    return res.json({
+      mode,
+      statusLabel: 'AI-traced draft — not simulated or hardware-tested',
+      summary:
+        typeof parsed.summary === 'string'
+          ? parsed.summary
+          : 'Analysis complete.',
+      safetyExcluded: Boolean(parsed.safetyExcluded),
+      safetyNotice:
+        typeof parsed.safetyNotice === 'string' && parsed.safetyNotice.trim()
+          ? parsed.safetyNotice
+          : 'Software review cannot determine or certify SIL or Performance Level (PL) ratings. Validate safety functions directly against hardwired schematics and certified safety controller tools in your vendor IDE.',
+      counts: {
+        total: findings.length,
+        critical,
+        warning,
+        info,
+      },
+      translatedCode:
+        typeof parsed.translatedCode === 'string' ? parsed.translatedCode : '',
+      lockInReport: {
+        score:
+          lockInRaw.score === 'Low' ||
+          lockInRaw.score === 'Medium' ||
+          lockInRaw.score === 'High'
+            ? lockInRaw.score
+            : 'Medium',
+        estimatedEffort:
+          typeof lockInRaw.estimatedEffort === 'string' &&
+          lockInRaw.estimatedEffort.trim()
+            ? lockInRaw.estimatedEffort
+            : 'Not applicable for this mode',
+        dependencies: Array.isArray(lockInRaw.dependencies)
+          ? lockInRaw.dependencies.map(String)
+          : [],
+      },
+      findings,
+      sourceVendor:
+        mode === 'cross_vendor' ? getVendorLabel(sourceVendor) : undefined,
+      targetVendor:
+        mode === 'cross_vendor' ? getVendorLabel(targetVendor) : undefined,
+      dialectNotes: Array.isArray(parsed.dialectNotes)
+        ? parsed.dialectNotes
+        : undefined,
+      instructionMappings: Array.isArray(parsed.instructionMappings)
+        ? parsed.instructionMappings
+        : undefined,
+      troubleshooter: parsed.troubleshooter ?? undefined,
+      sopFds: parsed.sopFds ?? undefined,
+    });
+  } catch (err: unknown) {
+    console.error('RungLab /api/analyze error:', err);
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err
+        ? Number((err as { status?: unknown }).status)
+        : 500;
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Unexpected error communicating with Gemini API.';
+    return res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: message,
+    });
+  }
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*path}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`RungLab workbench running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
