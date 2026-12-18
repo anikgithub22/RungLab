@@ -44,6 +44,21 @@ const TRIAL_CHECKSUM_SALT = 'runglab-offline-trial-v1';
 const RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64 =
   'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEd1K3ufeT3jLxLMW2wnMh670owqeJgZM+4Wli2FAKR/Ohob7gAd2v43JFkWqqFjBb7LN/FECtMUil/TMLzE5LQQ==';
 
+function getOfflinePublicKeySpkiB64(): string {
+  const envKey =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_RUNGLAB_OFFLINE_PUBLIC_KEY === 'string'
+      ? import.meta.env.VITE_RUNGLAB_OFFLINE_PUBLIC_KEY.trim()
+      : '';
+  return envKey || RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64;
+}
+
+export function isOfflineSignedToken(key: string): boolean {
+  const trimmed = key.trim();
+  return trimmed.startsWith('RLPREM1.') || trimmed.startsWith('RUNGLAB1.');
+}
+
 export interface TrialRecord {
   installId: string;
   firstRunTimestamp: number;
@@ -227,17 +242,19 @@ function normalizeEcdsaSignature(sigBytes: Uint8Array): Uint8Array {
 
 /**
  * Verifies an air-gapped offline token formatted as:
- *   RUNGLAB1.<base64url(JSON_payload)>.<base64url(ECDSA_P256_SHA256_signature)>
+ *   RLPREM1.<base64url(JSON_payload)>.<base64url(ECDSA_P256_SHA256_signature)>
+ *   (also supports legacy RUNGLAB1.* prefix)
  */
 export async function verifyOfflineLicenseToken(
-  token: string
+  token: string,
+  overridePublicKeySpkiB64?: string
 ): Promise<LicenseActivationResult> {
   const trimmed = token.trim();
-  if (!trimmed.startsWith('RUNGLAB1.')) {
+  if (!isOfflineSignedToken(trimmed)) {
     return {
       valid: false,
       message:
-        'Unrecognized offline token format. Expected RUNGLAB1.<payload>.<signature>.',
+        'Unrecognized offline token format. Expected RLPREM1.<payload>.<signature>.',
     };
   }
 
@@ -260,7 +277,9 @@ export async function verifyOfflineLicenseToken(
     const payloadBytes = base64UrlToUint8Array(parts[1]);
     const rawSigBytes = base64UrlToUint8Array(parts[2]);
     const sigBytes = normalizeEcdsaSignature(rawSigBytes);
-    const spkiBytes = base64ToUint8Array(RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64);
+    const spkiBytes = base64ToUint8Array(
+      overridePublicKeySpkiB64?.trim() || getOfflinePublicKeySpkiB64()
+    );
 
     const publicKey = await crypto.subtle.importKey(
       'spki',
@@ -270,7 +289,7 @@ export async function verifyOfflineLicenseToken(
       ['verify']
     );
 
-    const signedData = new TextEncoder().encode(`RUNGLAB1.${parts[1]}`);
+    const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const verified = await crypto.subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
       publicKey,
@@ -482,7 +501,7 @@ export async function activateLicenseKey(
     };
   } catch {
     // Network unreachable — fall back to offline public-key token verification
-    if (key.startsWith('RUNGLAB1.')) {
+    if (isOfflineSignedToken(key)) {
       const offlineRes = await verifyOfflineLicenseToken(key);
       if (offlineRes.valid && offlineRes.license) {
         writeLocalJson(LICENSE_STORAGE_KEY, offlineRes.license);
@@ -492,7 +511,7 @@ export async function activateLicenseKey(
     return {
       valid: false,
       message:
-        'Unable to reach /api/verify-license. For air-gapped activation, paste a signed RUNGLAB1 offline token.',
+        'Unable to reach /api/verify-license. For air-gapped activation, paste a signed RLPREM1 offline token.',
     };
   }
 }

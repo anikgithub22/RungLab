@@ -21,7 +21,7 @@ cp .env.example .env
 npm run dev
 ```
 
-After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—previously generated findings, source artifacts, and `decisions.log` audit trails remain readable while new AI analyses, translations, and `.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RUNGLAB1` offline activation tokens verified locally without internet access.)*
+After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—previously generated findings, source artifacts, and `decisions.log` audit trails remain readable while new AI analyses, translations, and `.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RLPREM1` offline activation tokens generated via `npm run license:keygen` and `npm run license:sign` and verified locally without internet access.)*
 
 ---
 

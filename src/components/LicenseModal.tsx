@@ -186,7 +186,7 @@ export function LicenseModal({
                       type="text"
                       value={licenseKey}
                       onChange={(e) => setLicenseKey(e.target.value)}
-                      placeholder="Paste license key or air-gapped RUNGLAB1... token"
+                      placeholder="Paste license key or air-gapped RLPREM1... token"
                       className="w-full pl-8 pr-3 py-2 rounded-lg bg-[#0A0E14] border border-slate-700 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-500"
                     />
                   </div>
@@ -200,7 +200,7 @@ export function LicenseModal({
                 </div>
                 <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
                   Supports online license keys via server verification and signed{' '}
-                  <code className="font-mono text-slate-300">RUNGLAB1.*</code>{' '}
+                  <code className="font-mono text-slate-300">RLPREM1.*</code>{' '}
                   offline tokens for air-gapped plant laptops.
                 </p>
               </div>

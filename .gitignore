@@ -7,4 +7,6 @@ coverage/
 .env*
 !.env.example
 .runglab-license.json
+.runglab-keys/
+*.pem
 

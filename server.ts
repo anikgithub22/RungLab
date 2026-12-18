@@ -583,29 +583,42 @@ async function writeLicenseDiskFile(data: LicenseDiskFile): Promise<void> {
   }
 }
 
-function verifyOfflineTokenServer(token: string): {
+export function verifyOfflineTokenServer(
+  token: string,
+  overridePublicKeySpkiB64?: string
+): {
   valid: boolean;
   message: string;
   license?: ServerActiveLicenseRecord;
 } {
   const trimmed = token.trim();
   const parts = trimmed.split('.');
-  if (parts.length !== 3 || parts[0] !== 'RUNGLAB1' || !parts[1] || !parts[2]) {
+  if (
+    parts.length !== 3 ||
+    (parts[0] !== 'RLPREM1' && parts[0] !== 'RUNGLAB1') ||
+    !parts[1] ||
+    !parts[2]
+  ) {
     return {
       valid: false,
-      message: 'Malformed offline token. Expected RUNGLAB1.<payload>.<signature>.',
+      message:
+        'Malformed offline token. Expected RLPREM1.<payload>.<signature>.',
     };
   }
 
   try {
-    const publicKeyDer = Buffer.from(RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64, 'base64');
+    const publicKeyB64 =
+      overridePublicKeySpkiB64?.trim() ||
+      process.env.RUNGLAB_OFFLINE_PUBLIC_KEY?.trim() ||
+      RUNGLAB_OFFLINE_PUBLIC_KEY_SPKI_B64;
+    const publicKeyDer = Buffer.from(publicKeyB64, 'base64');
     const publicKey = crypto.createPublicKey({
       key: publicKeyDer,
       format: 'der',
       type: 'spki',
     });
 
-    const signedData = Buffer.from(`RUNGLAB1.${parts[1]}`, 'utf8');
+    const signedData = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
     const sigBuf = Buffer.from(parts[2], 'base64url');
 
     const verified =
@@ -932,9 +945,10 @@ app.post('/api/verify-license', async (req, res) => {
     });
   }
 
-  const result = key.startsWith('RUNGLAB1.')
-    ? verifyOfflineTokenServer(key)
-    : await verifyLicenseWithProvider(key, installId);
+  const result =
+    key.startsWith('RLPREM1.') || key.startsWith('RUNGLAB1.')
+      ? verifyOfflineTokenServer(key)
+      : await verifyLicenseWithProvider(key, installId);
 
   if (!result.valid || !result.license) {
     return res.status(400).json({
