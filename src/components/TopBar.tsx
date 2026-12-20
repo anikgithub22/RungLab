@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { SAMPLE_PROJECTS } from '../data/sampleProjects';
 import type { LicenseStatus } from '../lib/license';
+import runglabLogo from '../assets/images/runglab_logo_icon_1797760073997.jpg';
 import type {
   SampleProject,
   SanitizationResult,
@@ -98,9 +99,16 @@ export function TopBar({
           <Menu className="w-5 h-5" />
         </button>
 
-        <span className="text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0">
-          RungLab
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <img
+            src={runglabLogo}
+            alt="RungLab logo"
+            className="w-7 h-7 rounded-md border border-slate-700/80 object-cover shrink-0"
+          />
+          <span className="text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0">
+            RungLab
+          </span>
+        </div>
 
         {/* SHA-256 fingerprint badge of loaded input text/files */}
         <button
