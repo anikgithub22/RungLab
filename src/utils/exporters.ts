@@ -199,7 +199,11 @@ export function exportReportMarkdown(
 }
 
 function escapeCsvCell(value: string): string {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  // Neutralize spreadsheet formula injection in untrusted PLC comments/tags/notes
+  if (/^[=+\-@\t\r]/.test(str) && !/^-?\d+(?:\.\d+)?$/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

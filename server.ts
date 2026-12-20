@@ -5,6 +5,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { runSafetyLogicGuard } from './src/utils/safetyGuard.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -471,24 +472,208 @@ const VALID_MODES = new Set([
   'sop_fds',
 ]);
 
-const app = express();
+const VALID_VENDORS = new Set([
+  'allen_bradley',
+  'siemens_scl',
+  'codesys',
+  'twincat',
+  'openplc',
+]);
+
+const VALID_SOP_FOCUS = new Set(['both', 'commissioning', 'troubleshooting']);
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+const ALLOWED_ARTIFACT_ROLES = new Set(['logic', 'alarm_csv', 'tags', 'other']);
+const MAX_ARTIFACTS = 12;
+const MAX_ARTIFACT_CONTENT_CHARS = 250_000;
+const MAX_FILE_NAME_CHARS = 120;
+const MAX_IMAGES = 6;
+const MAX_IMAGE_BASE64_CHARS = 10_000_000;
+const MAX_TOTAL_IMAGE_BASE64_CHARS = 18_000_000;
+const MAX_LICENSE_KEY_CHARS = 4096;
+const MAX_INSTALL_ID_CHARS = 128;
+const INSTALL_ID_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
+const TRIAL_FUTURE_SKEW_MS = 5 * 60_000;
+const PROVIDER_TIMEOUT_MS = 10_000;
+
+const ALLOWED_CORS_ORIGINS = new Set(
+  (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && item !== '*')
+);
+
+function isOriginAllowed(
+  originHeader: string,
+  req: express.Request
+): boolean {
+  if (ALLOWED_CORS_ORIGINS.has(originHeader)) {
+    return true;
+  }
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (!rawHost) return false;
+    return parsedOrigin.host.toLowerCase() === rawHost;
+  } catch {
+    return false;
+  }
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  maxKeys?: number;
+  message?: string;
+}): express.RequestHandler {
+  const { windowMs, max, maxKeys = 5000 } = options;
+  const message =
+    options.message ||
+    'Too many requests from this client. Please wait before trying again.';
+  const buckets = new Map<string, number[]>();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const key = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 128);
+
+    if (buckets.size >= maxKeys && !buckets.has(key)) {
+      for (const [entryKey, timestamps] of buckets) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1] <= cutoff) {
+          buckets.delete(entryKey);
+        }
+      }
+      if (buckets.size >= maxKeys) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          buckets.delete(oldestKey);
+        }
+      }
+    }
+
+    const recent = (buckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= max) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((recent[0] + windowMs - now) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: message,
+        retryable: true,
+      });
+    }
+
+    recent.push(now);
+    buckets.set(key, recent);
+    return next();
+  };
+}
+
+const analyzeRateLimiter = createRateLimiter({
+  windowMs: 10 * 60_000,
+  max: 15,
+  message: 'Analysis rate limit reached. Please wait a few minutes and try again.',
+});
+
+const verifyLicenseRateLimiter = createRateLimiter({
+  windowMs: 10 * 60_000,
+  max: 12,
+  message: 'Too many license verification attempts. Please wait before retrying.',
+});
+
+const licenseStateRateLimiter = createRateLimiter({
+  windowMs: 10 * 60_000,
+  max: 60,
+  message: 'License state request limit reached. Please retry shortly.',
+});
+
+export const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (req.secure || proto === 'https') {
+    res.setHeader(
+      'Strict-Transport-Security',
+      'max-age=31536000; includeSubDomains'
+    );
+  }
+  return next();
+});
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && typeof origin === 'string') {
+    res.setHeader('Vary', 'Origin');
+    if (ALLOWED_CORS_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, x-simulate-expired'
+      );
+    }
+
+    if (req.method === 'OPTIONS') {
+      return isOriginAllowed(origin, req)
+        ? res.sendStatus(204)
+        : res.status(403).json({ error: 'Cross-origin preflight denied.' });
+    }
+
+    if (
+      req.method === 'POST' ||
+      req.method === 'PUT' ||
+      req.method === 'PATCH' ||
+      req.method === 'DELETE'
+    ) {
+      if (!isOriginAllowed(origin, req)) {
+        return res.status(403).json({ error: 'Cross-origin request denied.' });
+      }
+    }
+  } else if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  return next();
+});
+
 app.use(express.json({ limit: '25mb' }));
 
-if (process.env.CORS_ORIGIN) {
-  const allowedOrigin = process.env.CORS_ORIGIN.trim();
-  app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', allowedOrigin);
-    res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.header(
-      'Access-Control-Allow-Headers',
-      'Content-Type, x-simulate-expired'
-    );
-    if (req.method === 'OPTIONS') {
-      return res.sendStatus(204);
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (err && typeof err === 'object' && 'type' in err) {
+      const errType = String((err as { type?: unknown }).type || '');
+      if (errType === 'entity.too.large') {
+        return res.status(413).json({ error: 'Request payload is too large.' });
+      }
+      if (errType === 'entity.parse.failed') {
+        return res.status(400).json({ error: 'Invalid JSON request body.' });
+      }
     }
-    return next();
-  });
-}
+    return next(err);
+  }
+);
 
 // Desktop wrappers (Tauri/Electron) can set RUNGLAB_DATA_DIR to the OS AppData folder
 // so `.runglab-license.json` persists independently of browser cache/cookies.
@@ -536,15 +721,23 @@ function isValidTrialRecordServer(record: unknown): record is ServerTrialRecord 
   const r = record as Partial<ServerTrialRecord>;
   if (
     typeof r.installId !== 'string' ||
-    r.installId.length < 8 ||
+    !INSTALL_ID_REGEX.test(r.installId) ||
     typeof r.firstRunTimestamp !== 'number' ||
     !Number.isFinite(r.firstRunTimestamp) ||
     r.firstRunTimestamp <= 0 ||
-    typeof r.checksum !== 'string'
+    r.firstRunTimestamp > Date.now() + TRIAL_FUTURE_SKEW_MS ||
+    typeof r.checksum !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(r.checksum)
   ) {
     return false;
   }
-  return r.checksum === computeTrialChecksumServer(r.installId, r.firstRunTimestamp);
+  const expected = computeTrialChecksumServer(r.installId, r.firstRunTimestamp);
+  const providedBuf = Buffer.from(r.checksum.toLowerCase(), 'hex');
+  const expectedBuf = Buffer.from(expected.toLowerCase(), 'hex');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
 }
 
 function isLicenseRecordActive(license?: ServerActiveLicenseRecord | null): boolean {
@@ -719,6 +912,7 @@ async function verifyLicenseWithProvider(
           Authorization: `Bearer ${apiKey}`,
         },
         body: body.toString(),
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
       });
       const data = (await resp.json()) as {
         valid?: boolean;
@@ -757,6 +951,7 @@ async function verifyLicenseWithProvider(
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
       });
       const data = (await resp.json()) as {
         success?: boolean;
@@ -802,6 +997,7 @@ async function verifyLicenseWithProvider(
             key: licenseKey,
             organization_id: accountId || undefined,
           }),
+          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
         }
       );
       const data = (await resp.json()) as {
@@ -851,6 +1047,7 @@ async function verifyLicenseWithProvider(
               scope: productId ? { product: productId } : undefined,
             },
           }),
+          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
         }
       );
       const data = (await resp.json()) as {
@@ -894,7 +1091,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/license/state', async (_req, res) => {
+app.get('/api/license/state', licenseStateRateLimiter, async (_req, res) => {
   const disk = await readLicenseDiskFile();
   const validTrial = isValidTrialRecordServer(disk.trial) ? disk.trial : null;
   const activeLicense = isLicenseRecordActive(disk.license)
@@ -906,8 +1103,18 @@ app.get('/api/license/state', async (_req, res) => {
   });
 });
 
-app.post('/api/license/state', async (req, res) => {
-  const incomingTrial = (req.body as { trial?: unknown })?.trial;
+app.post('/api/license/state', licenseStateRateLimiter, async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as { trial?: unknown }) : {};
+  const incomingTrial = body.trial;
+  if (
+    incomingTrial &&
+    typeof incomingTrial === 'object' &&
+    typeof (incomingTrial as { firstRunTimestamp?: unknown }).firstRunTimestamp === 'number' &&
+    (incomingTrial as { firstRunTimestamp: number }).firstRunTimestamp >
+      Date.now() + TRIAL_FUTURE_SKEW_MS
+  ) {
+    return res.status(400).json({ error: 'Trial timestamp cannot be in the future.' });
+  }
   if (!isValidTrialRecordServer(incomingTrial)) {
     return res.status(400).json({ error: 'Invalid trial record checksum.' });
   }
@@ -932,23 +1139,41 @@ app.post('/api/license/state', async (req, res) => {
   });
 });
 
-app.post('/api/verify-license', async (req, res) => {
-  const { licenseKey, installId } = req.body as {
-    licenseKey?: string;
-    installId?: string;
-  };
-  const key = typeof licenseKey === 'string' ? licenseKey.trim() : '';
+app.post('/api/verify-license', verifyLicenseRateLimiter, async (req, res) => {
+  const body =
+    req.body && typeof req.body === 'object'
+      ? (req.body as { licenseKey?: unknown; installId?: unknown })
+      : {};
+  const key = typeof body.licenseKey === 'string' ? body.licenseKey.trim() : '';
   if (!key) {
     return res.status(400).json({
       valid: false,
       message: 'Enter a license key or offline token.',
     });
   }
+  if (key.length > MAX_LICENSE_KEY_CHARS) {
+    return res.status(400).json({
+      valid: false,
+      message: 'License key exceeds maximum allowed length.',
+    });
+  }
+
+  let safeInstallId: string | undefined;
+  if (typeof body.installId === 'string' && body.installId.trim().length > 0) {
+    const trimmedInstallId = body.installId.trim();
+    if (trimmedInstallId.length > MAX_INSTALL_ID_CHARS) {
+      return res.status(400).json({
+        valid: false,
+        message: 'Invalid installation identifier.',
+      });
+    }
+    safeInstallId = trimmedInstallId;
+  }
 
   const result =
     key.startsWith('RLPREM1.') || key.startsWith('RUNGLAB1.')
       ? verifyOfflineTokenServer(key)
-      : await verifyLicenseWithProvider(key, installId);
+      : await verifyLicenseWithProvider(key, safeInstallId);
 
   if (!result.valid || !result.license) {
     return res.status(400).json({
@@ -966,7 +1191,7 @@ app.post('/api/verify-license', async (req, res) => {
   return res.json(result);
 });
 
-app.delete('/api/license/active', async (_req, res) => {
+app.delete('/api/license/active', licenseStateRateLimiter, async (_req, res) => {
   const disk = await readLicenseDiskFile();
   await writeLicenseDiskFile({
     trial: disk.trial ?? null,
@@ -975,7 +1200,7 @@ app.delete('/api/license/active', async (_req, res) => {
   return res.json({ ok: true });
 });
 
-app.post('/api/analyze', async (req, res) => {
+app.post('/api/analyze', analyzeRateLimiter, async (req, res) => {
   try {
     const disk = await readLicenseDiskFile();
     const hasActiveLicense = isLicenseRecordActive(disk.license);
@@ -1012,34 +1237,130 @@ app.post('/api/analyze', async (req, res) => {
       });
     }
 
-    const {
-      mode,
-      artifacts,
-      images,
-      sourceVendor,
-      targetVendor,
-      sopFocus,
-    } = req.body as {
-      mode?: string;
-      artifacts?: Array<{ fileName: string; content: string; role?: string }>;
-      images?: Array<{ mimeType: string; base64Data: string; name?: string }>;
-      sourceVendor?: string;
-      targetVendor?: string;
-      sopFocus?: string;
-    };
+    const body =
+      req.body && typeof req.body === 'object'
+        ? (req.body as {
+            mode?: unknown;
+            artifacts?: unknown;
+            images?: unknown;
+            sourceVendor?: unknown;
+            targetVendor?: unknown;
+            sopFocus?: unknown;
+          })
+        : {};
 
+    const mode = typeof body.mode === 'string' ? body.mode : '';
     if (!mode || !VALID_MODES.has(mode)) {
       return res.status(400).json({ error: 'Invalid or unsupported analysis mode.' });
     }
 
-    const validArtifacts = Array.isArray(artifacts)
-      ? artifacts.filter(
-          (a) => typeof a?.content === 'string' && a.content.trim().length > 0
-        )
-      : [];
-    const validImages = Array.isArray(images)
-      ? images.filter((img) => Boolean(img?.base64Data) && Boolean(img?.mimeType))
-      : [];
+    const sourceVendor =
+      typeof body.sourceVendor === 'string' && VALID_VENDORS.has(body.sourceVendor)
+        ? body.sourceVendor
+        : undefined;
+    const targetVendor =
+      typeof body.targetVendor === 'string' && VALID_VENDORS.has(body.targetVendor)
+        ? body.targetVendor
+        : undefined;
+    const sopFocus =
+      typeof body.sopFocus === 'string' && VALID_SOP_FOCUS.has(body.sopFocus)
+        ? body.sopFocus
+        : undefined;
+
+    if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) {
+      return res.status(400).json({ error: 'Artifacts must be an array.' });
+    }
+    if (body.images !== undefined && !Array.isArray(body.images)) {
+      return res.status(400).json({ error: 'Images must be an array.' });
+    }
+
+    const rawArtifacts = Array.isArray(body.artifacts) ? body.artifacts : [];
+    if (rawArtifacts.length > MAX_ARTIFACTS) {
+      return res.status(400).json({
+        error: `Too many artifacts submitted (maximum ${MAX_ARTIFACTS}).`,
+      });
+    }
+
+    const validArtifacts: Array<{
+      id: string;
+      name: string;
+      content: string;
+      role?: 'logic' | 'alarm_csv' | 'tags' | 'other';
+    }> = [];
+
+    for (let i = 0; i < rawArtifacts.length; i++) {
+      const a = rawArtifacts[i] as {
+        fileName?: unknown;
+        content?: unknown;
+        role?: unknown;
+      };
+      if (typeof a?.content !== 'string' || a.content.trim().length === 0) {
+        continue;
+      }
+      if (a.content.length > MAX_ARTIFACT_CONTENT_CHARS) {
+        return res.status(400).json({
+          error: `Artifact "${i + 1}" exceeds maximum allowed size (${MAX_ARTIFACT_CONTENT_CHARS.toLocaleString()} characters).`,
+        });
+      }
+      const rawName = typeof a.fileName === 'string' ? a.fileName : 'Direct Input';
+      const safeName =
+        rawName
+          .replace(/[\r\n\t\0]/g, ' ')
+          .replace(/---/g, '—')
+          .trim()
+          .slice(0, MAX_FILE_NAME_CHARS) || 'Direct Input';
+      const safeRole =
+        typeof a.role === 'string' && ALLOWED_ARTIFACT_ROLES.has(a.role)
+          ? (a.role as 'logic' | 'alarm_csv' | 'tags' | 'other')
+          : 'logic';
+      validArtifacts.push({
+        id: `srv-${i + 1}`,
+        name: safeName,
+        content: a.content,
+        role: safeRole,
+      });
+    }
+
+    const rawImages = Array.isArray(body.images) ? body.images : [];
+    if (rawImages.length > MAX_IMAGES) {
+      return res.status(400).json({
+        error: `Too many images submitted (maximum ${MAX_IMAGES}).`,
+      });
+    }
+
+    const validImages: Array<{ mimeType: string; base64Data: string }> = [];
+    let totalImageBase64Chars = 0;
+    for (const rawImg of rawImages) {
+      const img = rawImg as { mimeType?: unknown; base64Data?: unknown };
+      if (!img?.base64Data && !img?.mimeType) {
+        continue;
+      }
+      if (typeof img?.mimeType !== 'string' || !ALLOWED_IMAGE_MIME_TYPES.has(img.mimeType)) {
+        return res.status(400).json({
+          error: 'Unsupported image format. Only PNG, JPEG, and WebP images are accepted.',
+        });
+      }
+      if (
+        typeof img?.base64Data !== 'string' ||
+        img.base64Data.length === 0 ||
+        img.base64Data.length > MAX_IMAGE_BASE64_CHARS ||
+        !/^[A-Za-z0-9+/=\s]+$/.test(img.base64Data)
+      ) {
+        return res.status(400).json({
+          error: 'Invalid or oversized image payload.',
+        });
+      }
+      totalImageBase64Chars += img.base64Data.length;
+      if (totalImageBase64Chars > MAX_TOTAL_IMAGE_BASE64_CHARS) {
+        return res.status(400).json({
+          error: 'Combined image uploads exceed maximum allowed payload size.',
+        });
+      }
+      validImages.push({
+        mimeType: img.mimeType,
+        base64Data: img.base64Data,
+      });
+    }
 
     if (validArtifacts.length === 0 && validImages.length === 0) {
       return res.status(400).json({
@@ -1048,21 +1369,34 @@ app.post('/api/analyze', async (req, res) => {
       });
     }
 
-    let promptHeader = `Tool Mode: ${mode}\nArtifact Count: ${validArtifacts.length} text/code file(s), ${validImages.length} image(s)\n`;
+    // Enforce the Safety Logic Guard server-side so direct API callers cannot bypass client filtering
+    const serverSafetyGuard = runSafetyLogicGuard(validArtifacts);
+    if (serverSafetyGuard.allContentExcluded && validImages.length === 0) {
+      return res.status(400).json({
+        error:
+          'Safety-rated logic detected and excluded by server-side safety guard. Validate safety functions directly in your vendor safety IDE.',
+        safetyExcluded: true,
+        safetyIndicators: serverSafetyGuard.detectedIndicators,
+      });
+    }
+
+    const sanitizedArtifacts = serverSafetyGuard.processedFiles;
+
+    let promptHeader = `Tool Mode: ${mode}\nArtifact Count: ${sanitizedArtifacts.length} text/code file(s), ${validImages.length} image(s)\n`;
     if (mode === 'sop_fds' && sopFocus) {
       promptHeader += `Requested Focus: ${sopFocus}\n`;
     }
 
-    const artifactSections = validArtifacts
+    const artifactSections = sanitizedArtifacts
       .map(
         (art, idx) =>
-          `--- ARTIFACT ${idx + 1}: ${art.fileName || 'Direct Input'} (Role: ${art.role || 'logic'}) ---\n${art.content}\n--- END ARTIFACT ${idx + 1} ---`
+          `--- ARTIFACT ${idx + 1}: ${art.name || 'Direct Input'} (Role: ${art.role || 'logic'}) ---\n${art.content}\n--- END ARTIFACT ${idx + 1} ---`
       )
       .join('\n\n');
 
     const modePrompt = getModeInstruction(mode, sourceVendor, targetVendor);
     const fullTextPrompt =
-      validArtifacts.length > 0
+      sanitizedArtifacts.length > 0
         ? `${modePrompt}\n\n${promptHeader}\n${artifactSections}`
         : `${modePrompt}\n\n${promptHeader}\nAnalyze the attached engineering screenshot(s) thoroughly.`;
 
@@ -1172,7 +1506,7 @@ app.post('/api/analyze', async (req, res) => {
         typeof parsed.summary === 'string'
           ? parsed.summary
           : 'Analysis complete.',
-      safetyExcluded: Boolean(parsed.safetyExcluded),
+      safetyExcluded: Boolean(parsed.safetyExcluded) || serverSafetyGuard.detected,
       safetyNotice:
         typeof parsed.safetyNotice === 'string' && parsed.safetyNotice.trim()
           ? parsed.safetyNotice
@@ -1218,14 +1552,10 @@ app.post('/api/analyze', async (req, res) => {
   } catch (err: unknown) {
     console.error('RungLab /api/analyze error:', err);
     const status = extractErrorStatus(err) ?? 500;
-    const rawMessage =
-      err instanceof Error
-        ? err.message
-        : 'Unexpected error communicating with Gemini API.';
     const transient = isTransientGeminiError(err);
     const message = transient
       ? 'Upstream Gemini model capacity is temporarily saturated (both primary and fallback models returned high demand). Please click Retry Analysis in a few seconds.'
-      : rawMessage;
+      : 'Unable to complete analysis request. Please review your input and try again.';
     return res.status(status >= 400 && status < 600 ? status : 500).json({
       error: message,
       retryable: transient,

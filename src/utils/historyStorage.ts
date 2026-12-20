@@ -174,6 +174,14 @@ export interface ImportedDecisionsLogPayload {
   reviews: Record<string, FindingReviewState>;
 }
 
+const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+const MAX_IMPORT_DECISIONS = 1000;
+
+function boundString(value: unknown, maxLen: number, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
+}
+
 export function parseImportedDecisionsLog(rawJson: string): {
   ok: true;
   data: ImportedDecisionsLogPayload;
@@ -181,6 +189,10 @@ export function parseImportedDecisionsLog(rawJson: string): {
   ok: false;
   error: string;
 } {
+  if (typeof rawJson !== 'string' || rawJson.length > MAX_IMPORT_BYTES) {
+    return { ok: false, error: 'Audit log file exceeds the 5 MB safety limit.' };
+  }
+
   let parsed: RawDecisionLog;
   try {
     parsed = JSON.parse(rawJson) as RawDecisionLog;
@@ -200,7 +212,9 @@ export function parseImportedDecisionsLog(rawJson: string): {
     ? (parsed.mode as ToolMode)
     : 'logic_review';
 
-  const decisions = Array.isArray(parsed.decisions) ? parsed.decisions : [];
+  const decisions = Array.isArray(parsed.decisions)
+    ? parsed.decisions.slice(0, MAX_IMPORT_DECISIONS)
+    : [];
 
   const findings: Finding[] = decisions.map((d, idx) => {
     const severity: Finding['severity'] =
@@ -217,12 +231,12 @@ export function parseImportedDecisionsLog(rawJson: string): {
         : 'unknown';
 
     return {
-      id: typeof d.findingId === 'string' && d.findingId ? d.findingId : `IMP-${idx + 1}`,
+      id: boundString(d.findingId, 64, `IMP-${idx + 1}`) || `IMP-${idx + 1}`,
       severity,
       evidenceBasis,
-      category: typeof d.category === 'string' ? d.category : 'Imported Audit Entry',
-      location: typeof d.location === 'string' ? d.location : 'Unspecified',
-      title: typeof d.title === 'string' ? d.title : `Imported Finding ${idx + 1}`,
+      category: boundString(d.category, 80, 'Imported Audit Entry'),
+      location: boundString(d.location, 240, 'Unspecified'),
+      title: boundString(d.title, 240, `Imported Finding ${idx + 1}`),
       description:
         'Imported from decisions.log audit record (full narrative text is stored in the Markdown/CSV report exports).',
       recommendation:
@@ -240,8 +254,8 @@ export function parseImportedDecisionsLog(rawJson: string): {
         : 'open';
     reviews[f.id] = {
       status,
-      note: typeof d?.engineerNote === 'string' ? d.engineerNote : '',
-      updatedAt: typeof d?.timestamp === 'string' ? d.timestamp : '',
+      note: boundString(d?.engineerNote, 4000, ''),
+      updatedAt: boundString(d?.timestamp, 64, ''),
     };
   });
 
@@ -249,10 +263,16 @@ export function parseImportedDecisionsLog(rawJson: string): {
   const warning = findings.filter((f) => f.severity === 'WARNING').length;
   const info = findings.filter((f) => f.severity === 'INFO').length;
 
-  const statusLabel =
-    typeof parsed.statusLabel === 'string' && parsed.statusLabel
-      ? parsed.statusLabel
-      : 'Imported audit log — read-only record';
+  const statusLabel = boundString(
+    parsed.statusLabel,
+    160,
+    'Imported audit log — read-only record'
+  ) || 'Imported audit log — read-only record';
+  const safeSourceArtifact =
+    boundString(parsed.sourceArtifact, 160, 'decisions.log') || 'decisions.log';
+  const safeInputSha256 = boundString(parsed.inputSha256, 128, '');
+  const safeExportedAt =
+    boundString(parsed.exportedAt, 64, '') || new Date().toISOString();
 
   const result: AnalysisResponse = {
     mode,
@@ -260,7 +280,7 @@ export function parseImportedDecisionsLog(rawJson: string): {
     analysisSource: statusLabel.toLowerCase().includes('local')
       ? 'local_offline'
       : 'ai_backend',
-    summary: `Imported ${findings.length} review decision${findings.length === 1 ? '' : 's'} from ${parsed.sourceArtifact || 'decisions.log'} (exported ${parsed.exportedAt || 'unknown date'}).`,
+    summary: `Imported ${findings.length} review decision${findings.length === 1 ? '' : 's'} from ${safeSourceArtifact} (exported ${safeExportedAt}).`,
     safetyExcluded: Boolean(parsed.safetyLogicGuard?.detected),
     safetyNotice:
       'Imported decisions.log record is read-only historical context. Never treat archived review entries as live PLC verification.',
@@ -277,24 +297,16 @@ export function parseImportedDecisionsLog(rawJson: string): {
       dependencies: [],
     },
     findings,
-    analyzedInputSha256:
-      typeof parsed.inputSha256 === 'string' ? parsed.inputSha256 : '',
+    analyzedInputSha256: safeInputSha256,
   };
 
   return {
     ok: true,
     data: {
       mode,
-      sourceName:
-        typeof parsed.sourceArtifact === 'string' && parsed.sourceArtifact
-          ? parsed.sourceArtifact
-          : 'Imported decisions.log',
-      inputSha256:
-        typeof parsed.inputSha256 === 'string' ? parsed.inputSha256 : '',
-      exportedAt:
-        typeof parsed.exportedAt === 'string'
-          ? parsed.exportedAt
-          : new Date().toISOString(),
+      sourceName: safeSourceArtifact,
+      inputSha256: safeInputSha256,
+      exportedAt: safeExportedAt,
       result,
       reviews,
     },

@@ -90,7 +90,7 @@ export function searchTagReferences(
   rawQuery: string,
   options: TagSearchOptions = {}
 ): TagSearchSummary {
-  const query = rawQuery.trim();
+  const query = rawQuery.trim().slice(0, 128);
   if (!query || files.length === 0) {
     return {
       query,

@@ -18,12 +18,28 @@
 export const TRIAL_DURATION_DAYS = 30;
 export const MS_PER_DAY = 86_400_000;
 const DEFAULT_CHECKOUT_URL = 'https://runglab.dev/pricing';
-export const PRICING_CHECKOUT_URL =
-  (typeof import.meta !== 'undefined' &&
+
+function sanitizeCheckoutUrl(candidate: string | undefined): string {
+  const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+  if (!trimmed) return DEFAULT_CHECKOUT_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Fall back to default URL
+  }
+  return DEFAULT_CHECKOUT_URL;
+}
+
+export const PRICING_CHECKOUT_URL = sanitizeCheckoutUrl(
+  typeof import.meta !== 'undefined' &&
     import.meta.env &&
-    typeof import.meta.env.VITE_CHECKOUT_URL === 'string' &&
-    import.meta.env.VITE_CHECKOUT_URL.trim()) ||
-  DEFAULT_CHECKOUT_URL;
+    typeof import.meta.env.VITE_CHECKOUT_URL === 'string'
+    ? import.meta.env.VITE_CHECKOUT_URL
+    : undefined
+);
 
 /**
  * Supports same-origin local Express (`/api/...`) by default, or an Open-Core
