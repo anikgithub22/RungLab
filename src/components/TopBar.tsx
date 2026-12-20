@@ -6,6 +6,7 @@ import {
   Copy,
   Fingerprint,
   FolderOpen,
+  History,
   Lock,
   Menu,
   Shield,
@@ -31,6 +32,8 @@ interface TopBarProps {
   inputSha256: string;
   licenseStatus: LicenseStatus;
   onOpenLicenseModal: () => void;
+  historyCount: number;
+  onOpenHistory: () => void;
 }
 
 export function TopBar({
@@ -43,6 +46,8 @@ export function TopBar({
   inputSha256,
   licenseStatus,
   onOpenLicenseModal,
+  historyCount,
+  onOpenHistory,
 }: TopBarProps) {
   const [sampleMenuOpen, setSampleMenuOpen] = useState(false);
   const [sanitizerPanelOpen, setSanitizerPanelOpen] = useState(false);
@@ -350,6 +355,22 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        {/* Saved Review History Button */}
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          title="Open Saved Review History & import decisions.log"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-800 bg-[#131923] hover:bg-slate-800/70 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70"
+        >
+          <History className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <span className="hidden sm:inline">History</span>
+          {historyCount > 0 && (
+            <span className="font-mono tabular-nums text-[11px] text-amber-300">
+              {historyCount}
+            </span>
+          )}
+        </button>
 
         {/* Load Sample Dropdown */}
         <div className="relative" ref={sampleRef}>

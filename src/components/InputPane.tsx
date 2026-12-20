@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
+  Cpu,
   Eye,
   FileCode2,
   FilePlus2,
@@ -46,6 +47,12 @@ interface InputPaneProps {
   onChangeSopFocus: (focus: SopFocus) => void;
   isAnalyzing: boolean;
   onRunAnalysis: () => void;
+  onRunOfflineScan: () => void;
+  highlightedCitation?: {
+    fileId: string;
+    lineNumber: number;
+    token: number;
+  } | null;
   isReadOnlyGrace?: boolean;
   onOpenLicenseModal?: () => void;
 }
@@ -108,17 +115,56 @@ export function InputPane({
   onChangeSopFocus,
   isAnalyzing,
   onRunAnalysis,
+  onRunOfflineScan,
+  highlightedCitation = null,
   isReadOnlyGrace = false,
   onOpenLicenseModal,
 }: InputPaneProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('raw');
   const [fileError, setFileError] = useState<string | null>(null);
+  const [editorScrollTop, setEditorScrollTop] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const activeFile =
     files.find((f) => f.id === activeFileId) ?? files[0] ?? null;
+
+  const activeHighlightedLine =
+    previewMode === 'raw' &&
+    highlightedCitation &&
+    activeFile &&
+    highlightedCitation.fileId === activeFile.id
+      ? highlightedCitation.lineNumber
+      : null;
+
+  useEffect(() => {
+    if (!highlightedCitation || !activeFile) return;
+    if (highlightedCitation.fileId !== activeFile.id) return;
+
+    setPreviewMode('raw');
+
+    const rafId = requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      const lineHeight = 24;
+      const paddingTop = 12;
+      const targetTop =
+        paddingTop +
+        Math.max(0, highlightedCitation.lineNumber - 1) * lineHeight -
+        ta.clientHeight / 2 +
+        lineHeight / 2;
+      const nextScroll = Math.max(0, targetTop);
+      ta.scrollTop = nextScroll;
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = nextScroll;
+      }
+      setEditorScrollTop(nextScroll);
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [highlightedCitation, activeFile]);
 
   const getDisplayedText = (): string => {
     if (!activeFile) return '';
@@ -622,71 +668,111 @@ export function InputPane({
         <div
           ref={gutterRef}
           aria-hidden="true"
-          className="py-3 px-2.5 select-none text-right font-mono text-xs leading-6 text-slate-600 bg-[#0D1118] border-r border-slate-800/80 overflow-hidden shrink-0 tabular-nums"
+          className="py-3 px-2.5 select-none text-right font-mono text-xs leading-6 text-slate-600 bg-[#0D1118] border-r border-slate-800/80 overflow-hidden shrink-0 tabular-nums relative z-10"
         >
-          {Array.from({ length: lineCount }, (_, i) => (
-            <div key={i + 1}>{i + 1}</div>
-          ))}
+          {Array.from({ length: lineCount }, (_, i) => {
+            const lineNum = i + 1;
+            const isHighlighted = activeHighlightedLine === lineNum;
+            return (
+              <div
+                key={lineNum}
+                className={
+                  isHighlighted
+                    ? 'bg-amber-500/25 text-amber-200 font-semibold -mx-2.5 px-2.5 border-r-2 border-amber-400'
+                    : ''
+                }
+              >
+                {lineNum}
+              </div>
+            );
+          })}
         </div>
 
-        <textarea
-          onScroll={(e) => {
-            if (gutterRef.current) {
-              gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-            }
-          }}
-          value={displayedText}
-          onChange={(e) => {
-            if (previewMode === 'raw' && activeFile) {
-              onUpdateFileContent(activeFile.id, e.target.value);
-            }
-          }}
-          readOnly={previewMode !== 'raw'}
-          spellCheck={false}
-          placeholder="Paste Structured Text, Ladder .L5X/.xml/.TcPOU, Tag/Alarm CSV, or drop multiple files above..."
-          aria-label="PLC code or CSV editor"
-          className={`flex-1 w-full h-full p-3 bg-transparent font-mono text-xs leading-6 resize-none focus:outline-none overflow-auto ${
-            previewMode === 'sanitized'
-              ? 'text-emerald-200/90 cursor-default'
-              : previewMode === 'safety_stripped'
-                ? 'text-red-200/90 cursor-default'
-                : 'text-slate-100 placeholder:text-slate-600'
-          }`}
-        />
+        <div className="flex-1 relative overflow-hidden">
+          {activeHighlightedLine !== null && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 right-0 h-6 bg-amber-500/12 border-y border-amber-400/35 z-0"
+              style={{
+                top: `${12 + (activeHighlightedLine - 1) * 24 - editorScrollTop}px`,
+              }}
+            />
+          )}
+          <textarea
+            ref={textareaRef}
+            onScroll={(e) => {
+              const top = e.currentTarget.scrollTop;
+              setEditorScrollTop(top);
+              if (gutterRef.current) {
+                gutterRef.current.scrollTop = top;
+              }
+            }}
+            value={displayedText}
+            onChange={(e) => {
+              if (previewMode === 'raw' && activeFile) {
+                onUpdateFileContent(activeFile.id, e.target.value);
+              }
+            }}
+            readOnly={previewMode !== 'raw'}
+            spellCheck={false}
+            placeholder="Paste Structured Text, Ladder .L5X/.xml/.TcPOU, Tag/Alarm CSV, or drop multiple files above..."
+            aria-label="PLC code or CSV editor"
+            className={`relative z-10 w-full h-full p-3 bg-transparent font-mono text-xs leading-6 resize-none focus:outline-none overflow-auto ${
+              previewMode === 'sanitized'
+                ? 'text-emerald-200/90 cursor-default'
+                : previewMode === 'safety_stripped'
+                  ? 'text-red-200/90 cursor-default'
+                  : 'text-slate-100 placeholder:text-slate-600'
+            }`}
+          />
+        </div>
       </div>
 
       {/* Bottom Action Bar */}
-      <div className="p-3.5 border-t border-slate-800/80 bg-[#0E131B] flex items-center justify-between gap-3 shrink-0">
-        <div className="text-xs text-slate-400 truncate tabular-nums">
+      <div className="p-3.5 border-t border-slate-800/80 bg-[#0E131B] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div className="text-xs text-slate-400 truncate tabular-nums min-w-0 flex-1">
           {isReadOnlyGrace
-            ? 'Read-only grace mode — upgrade to run new AI analyses & translations'
+            ? 'Read-only grace mode — Local Offline Scan still works free; upgrade for AI deep reviews'
             : safetyGuard.allContentExcluded && uploadedImages.length === 0
               ? 'All pasted text is safety-rated and excluded — add standard logic or an image to run AI review'
               : sanitizerEnabled
-                ? `${redactedCount} sensitive item${redactedCount === 1 ? '' : 's'} masked locally before send`
-                : 'Privacy Sanitizer is OFF — raw text will be sent'}
+                ? `${redactedCount} sensitive item${redactedCount === 1 ? '' : 's'} masked locally before AI send`
+                : 'Privacy Sanitizer is OFF — raw text will be sent to AI'}
         </div>
 
-        {isReadOnlyGrace ? (
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => onOpenLicenseModal?.()}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            disabled={isAnalyzing || !hasTextContent}
+            onClick={onRunOfflineScan}
+            title="Run deterministic local analyzer in your browser (zero API calls, works offline)"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/12 hover:bg-sky-500/20 disabled:opacity-40 disabled:pointer-events-none text-sky-200 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
           >
-            <Lock className="w-3.5 h-3.5" />
-            <span>Upgrade to Run</span>
+            <Cpu className="w-3.5 h-3.5" />
+            <span>Run Offline Scan</span>
           </button>
-        ) : (
-          <button
-            type="button"
-            disabled={!canRun}
-            onClick={onRunAnalysis}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>{isAnalyzing ? 'Analyzing...' : ACTION_LABELS[activeMode]}</span>
-          </button>
-        )}
+
+          {isReadOnlyGrace ? (
+            <button
+              type="button"
+              onClick={() => onOpenLicenseModal?.()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Upgrade for AI</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canRun}
+              onClick={onRunAnalysis}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{isAnalyzing ? 'Analyzing...' : ACTION_LABELS[activeMode]}</span>
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );

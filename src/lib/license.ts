@@ -17,7 +17,13 @@
 
 export const TRIAL_DURATION_DAYS = 30;
 export const MS_PER_DAY = 86_400_000;
-export const PRICING_CHECKOUT_URL = 'https://runglab.example.com/pricing';
+const DEFAULT_CHECKOUT_URL = 'https://runglab.dev/pricing';
+export const PRICING_CHECKOUT_URL =
+  (typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_CHECKOUT_URL === 'string' &&
+    import.meta.env.VITE_CHECKOUT_URL.trim()) ||
+  DEFAULT_CHECKOUT_URL;
 
 /**
  * Supports same-origin local Express (`/api/...`) by default, or an Open-Core

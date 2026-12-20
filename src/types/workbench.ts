@@ -105,9 +105,29 @@ export interface SopFdsOutput {
   troubleshootingGuide: TroubleshootingRow[];
 }
 
+export type AnalysisSource = 'ai_backend' | 'local_offline';
+
+export interface AlarmMetrics {
+  totalAlarms: number;
+  priorityCounts: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    other: number;
+  };
+  zeroDelayCount: number;
+  zeroDeadbandCount: number;
+  autoAckCount: number;
+  chatteringTags: Array<{ tag: string; count: number }>;
+  floodDetected: boolean;
+  maxAlarmsIn10Min: number;
+}
+
 export interface AnalysisResponse {
   mode: ToolMode;
   statusLabel: string;
+  analysisSource?: AnalysisSource;
   summary: string;
   safetyExcluded: boolean;
   safetyNotice: string;
@@ -122,6 +142,18 @@ export interface AnalysisResponse {
   instructionMappings?: InstructionMapping[];
   troubleshooter?: TroubleshooterOutput;
   sopFds?: SopFdsOutput;
+  alarmMetrics?: AlarmMetrics;
+}
+
+export interface SavedHistoryEntry {
+  id: string;
+  savedAt: string;
+  mode: ToolMode;
+  sourceName: string;
+  inputSha256: string;
+  analysisSource: AnalysisSource;
+  result: AnalysisResponse;
+  reviews: Record<string, FindingReviewState>;
 }
 
 export interface SanitizerSettings {

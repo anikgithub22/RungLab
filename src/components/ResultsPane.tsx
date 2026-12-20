@@ -5,34 +5,49 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Columns2,
   Copy,
+  Cpu,
   Download,
+  Eye,
+  EyeOff,
   FileJson,
   FileSpreadsheet,
   Info,
+  LocateFixed,
   Lock,
   MessageSquarePlus,
   RotateCcw,
   Search,
   ShieldAlert,
+  Sparkles,
   XCircle,
 } from 'lucide-react';
 import type {
   AnalysisResponse,
+  ArtifactFile,
   EvidenceBasis,
   Finding,
   FindingReviewState,
   FindingSeverity,
+  RedactedEntry,
   ReviewDecisionStatus,
   SafetyGuardResult,
   ToolMode,
 } from '../types/workbench';
+import {
+  extractSourceSnippet,
+  parseLineCitation,
+} from '../utils/citations';
 import {
   exportAuditLogJson,
   exportFindingsCsv,
   exportReportMarkdown,
   sortFindings,
 } from '../utils/exporters';
+import { desanitizeEngineeringText } from '../utils/sanitizer';
+import { DiffCodeViewer } from './DiffCodeViewer';
+import { MetricsCharts } from './MetricsCharts';
 
 interface ResultsPaneProps {
   activeMode: ToolMode;
@@ -49,6 +64,9 @@ interface ResultsPaneProps {
   ) => void;
   onResetReviews: () => void;
   safetyGuard: SafetyGuardResult;
+  files: ArtifactFile[];
+  redactedEntries: RedactedEntry[];
+  onJumpToCitation: (location: string) => void;
   isReadOnlyGrace?: boolean;
   onOpenLicenseModal?: () => void;
   onRetryAnalysis?: () => void;
@@ -92,6 +110,9 @@ export function ResultsPane({
   onUpdateReview,
   onResetReviews,
   safetyGuard,
+  files,
+  redactedEntries,
+  onJumpToCitation,
   isReadOnlyGrace = false,
   onOpenLicenseModal,
   onRetryAnalysis,
@@ -105,6 +126,9 @@ export function ResultsPane({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [checkedSteps, setCheckedSteps] = useState<Record<number, boolean>>({});
+  const [desanitizeLocal, setDesanitizeLocal] = useState(false);
+  const [diffFixIds, setDiffFixIds] = useState<Record<string, boolean>>({});
+  const [translationView, setTranslationView] = useState<'code' | 'diff'>('diff');
 
   React.useEffect(() => {
     setSeverityFilter('All');
@@ -112,17 +136,67 @@ export function ResultsPane({
     setDecisionFilter('All');
     setSearchQuery('');
     setEditingNoteId(null);
+    setDiffFixIds({});
   }, [activeMode]);
 
   React.useEffect(() => {
     setCheckedSteps({});
     setEditingNoteId(null);
+    setDiffFixIds({});
   }, [result]);
 
+  // Pure client-side de-sanitization for display & local export only.
+  // Never sent back to any API.
+  const displayResult = useMemo<AnalysisResponse | null>(() => {
+    if (!result) return null;
+    if (!desanitizeLocal || redactedEntries.length === 0) return result;
+    const restore = (text: string) =>
+      desanitizeEngineeringText(text, redactedEntries);
+    return {
+      ...result,
+      summary: restore(result.summary),
+      translatedCode: result.translatedCode
+        ? restore(result.translatedCode)
+        : result.translatedCode,
+      dialectNotes: result.dialectNotes?.map(restore),
+      findings: result.findings.map((f) => ({
+        ...f,
+        location: restore(f.location),
+        title: restore(f.title),
+        description: restore(f.description),
+        recommendation: restore(f.recommendation),
+        codeFix: f.codeFix ? restore(f.codeFix) : f.codeFix,
+      })),
+      troubleshooter: result.troubleshooter
+        ? {
+            ...result.troubleshooter,
+            probableCause: restore(result.troubleshooter.probableCause),
+            citedLocations: result.troubleshooter.citedLocations.map(restore),
+            whatToCheckFirst:
+              result.troubleshooter.whatToCheckFirst.map(restore),
+            timelineCorrelation:
+              result.troubleshooter.timelineCorrelation.map((row) => ({
+                ...row,
+                alarmOrTag: restore(row.alarmOrTag),
+                logicCorrelation: restore(row.logicCorrelation),
+              })),
+          }
+        : result.troubleshooter,
+    };
+  }, [result, desanitizeLocal, redactedEntries]);
+
   const sortedFindings = useMemo(() => {
-    if (!result) return [];
-    return sortFindings(result.findings);
-  }, [result]);
+    if (!displayResult) return [];
+    return sortFindings(displayResult.findings);
+  }, [displayResult]);
+
+  const originalLogicFile = useMemo(() => {
+    return (
+      files.find((f) => f.role === 'logic' && f.content.trim().length > 0) ??
+      files[0] ??
+      null
+    );
+  }, [files]);
 
   const unresolvedHighRiskCount = useMemo(() => {
     return sortedFindings.filter(
@@ -236,7 +310,15 @@ export function ResultsPane({
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
-            <span className="font-mono text-amber-300">{f.location}</span>
+            <button
+              type="button"
+              onClick={() => onJumpToCitation(f.location)}
+              title="Jump to and highlight this location in Source Artifacts"
+              className="inline-flex items-center gap-1 font-mono text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 underline-offset-2 transition-colors text-left"
+            >
+              <LocateFixed className="w-3 h-3 shrink-0 text-amber-400" />
+              <span>{f.location}</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2 text-xs">
@@ -281,40 +363,85 @@ export function ResultsPane({
           <span className="text-slate-200">{f.recommendation}</span>
         </div>
 
-        {/* Copyable Code Fix */}
-        {f.codeFix && f.codeFix.trim().length > 0 && (
-          <div className="rounded-md border border-slate-800 bg-[#080B10] overflow-hidden">
-            <div className="px-3 py-1.5 border-b border-slate-800/80 bg-[#0E131B] flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-slate-400">
-                Suggested Fix Snippet
-              </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(f.codeFix || '');
-                  setCopiedFixId(f.id);
-                  setTimeout(() => setCopiedFixId(null), 1600);
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
-              >
-                {copiedFixId === f.id ? (
-                  <>
-                    <Check className="w-3 h-3 text-emerald-400" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3 text-slate-400" />
-                    <span>Copy Fix</span>
-                  </>
-                )}
-              </button>
+        {/* Copyable Code Fix + Optional Side-by-Side Diff */}
+        {f.codeFix && f.codeFix.trim().length > 0 && (() => {
+          const parsedCit = parseLineCitation(f.location, files);
+          const citFile = parsedCit.fileId
+            ? files.find((fl) => fl.id === parsedCit.fileId)
+            : undefined;
+          const canCompare = Boolean(citFile && parsedCit.lineNumber);
+          const showDiff = canCompare && Boolean(diffFixIds[f.id]);
+          const snippet =
+            canCompare && citFile && parsedCit.lineNumber
+              ? extractSourceSnippet(citFile.content, parsedCit.lineNumber, 3)
+              : null;
+
+          return (
+            <div className="rounded-md border border-slate-800 bg-[#080B10] overflow-hidden">
+              <div className="px-3 py-1.5 border-b border-slate-800/80 bg-[#0E131B] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-400">
+                  Suggested Fix Snippet
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {canCompare && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDiffFixIds((prev) => ({
+                          ...prev,
+                          [f.id]: !prev[f.id],
+                        }))
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border transition-colors ${
+                        showDiff
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                          : 'border-slate-700 text-slate-300 hover:text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      <Columns2 className="w-3 h-3" />
+                      <span>{showDiff ? 'Snippet View' : 'Compare Diff'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(f.codeFix || '');
+                      setCopiedFixId(f.id);
+                      setTimeout(() => setCopiedFixId(null), 1600);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    {copiedFixId === f.id ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-slate-400" />
+                        <span>Copy Fix</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+              {showDiff && snippet && citFile ? (
+                <DiffCodeViewer
+                  leftLabel={`${citFile.name} (L${snippet.startLine}+)`}
+                  rightLabel="Suggested Fix"
+                  leftCode={snippet.text}
+                  rightCode={f.codeFix}
+                  leftStartLine={snippet.startLine}
+                  rightStartLine={1}
+                />
+              ) : (
+                <pre className="p-2.5 font-mono text-[11px] leading-5 text-emerald-200/95 overflow-x-auto">
+                  <code>{f.codeFix}</code>
+                </pre>
+              )}
             </div>
-            <pre className="p-2.5 font-mono text-[11px] leading-5 text-emerald-200/95 overflow-x-auto">
-              <code>{f.codeFix}</code>
-            </pre>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Saved Engineer Note */}
         {review.note && !isEditing && (
@@ -422,27 +549,47 @@ export function ResultsPane({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {redactedEntries.length > 0 && displayResult && (
+            <button
+              type="button"
+              onClick={() => setDesanitizeLocal((prev) => !prev)}
+              title="Locally restore [REDACTED_*] and SITE1_ placeholders in displayed findings and exports (never sent to any server)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                desanitizeLocal
+                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20'
+                  : 'border-slate-700 bg-[#141A24] text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {desanitizeLocal ? (
+                <Eye className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+              )}
+              <span>{desanitizeLocal ? 'De-sanitized (Local)' : 'Restore Placeholders'}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={!result || (!isReadOnlyGrace && unresolvedHighRiskCount > 0)}
+            disabled={!displayResult || (!isReadOnlyGrace && unresolvedHighRiskCount > 0)}
             onClick={() => {
-              if (!result) return;
+              if (!displayResult) return;
               if (isReadOnlyGrace) {
                 onOpenLicenseModal?.();
                 return;
               }
-              exportReportMarkdown(result, sourceName, inputSha256, reviews);
+              exportReportMarkdown(displayResult, sourceName, inputSha256, reviews);
             }}
             title={
-              isReadOnlyGrace && result
+              isReadOnlyGrace && displayResult
                 ? '30-day trial expired — upgrade to RungLab Premium to export reports'
-                : reviewGateLocked && result
+                : reviewGateLocked && displayResult
                   ? 'Resolve all CRITICAL findings before exporting report'
                   : 'Export Markdown engineering report'
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 bg-[#141A24] hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none text-xs font-medium text-slate-100 whitespace-nowrap shrink-0 transition-colors"
           >
-            {exportLocked && result ? (
+            {exportLocked && displayResult ? (
               <Lock className="w-3.5 h-3.5 text-red-400" />
             ) : (
               <Download className="w-3.5 h-3.5 text-amber-400" />
@@ -452,25 +599,25 @@ export function ResultsPane({
 
           <button
             type="button"
-            disabled={!result || (!isReadOnlyGrace && unresolvedHighRiskCount > 0)}
+            disabled={!displayResult || (!isReadOnlyGrace && unresolvedHighRiskCount > 0)}
             onClick={() => {
-              if (!result) return;
+              if (!displayResult) return;
               if (isReadOnlyGrace) {
                 onOpenLicenseModal?.();
                 return;
               }
-              exportFindingsCsv(result, sourceName, reviews);
+              exportFindingsCsv(displayResult, sourceName, reviews);
             }}
             title={
-              isReadOnlyGrace && result
+              isReadOnlyGrace && displayResult
                 ? '30-day trial expired — upgrade to RungLab Premium to export findings CSV'
-                : reviewGateLocked && result
+                : reviewGateLocked && displayResult
                   ? 'Resolve all CRITICAL findings before exporting findings CSV'
                   : 'Export CSV findings register'
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 bg-[#141A24] hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none text-xs font-medium text-slate-100 whitespace-nowrap shrink-0 transition-colors"
           >
-            {exportLocked && result ? (
+            {exportLocked && displayResult ? (
               <Lock className="w-3.5 h-3.5 text-red-400" />
             ) : (
               <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
@@ -480,11 +627,11 @@ export function ResultsPane({
 
           <button
             type="button"
-            disabled={!result}
+            disabled={!displayResult}
             onClick={() =>
-              result &&
+              displayResult &&
               exportAuditLogJson(
-                result,
+                displayResult,
                 sourceName,
                 inputSha256,
                 reviews,
@@ -581,17 +728,39 @@ export function ResultsPane({
           </div>
         )}
 
-        {!isAnalyzing && result && (
+        {!isAnalyzing && displayResult && (
           <>
-            {/* Mandatory Output Status Pill */}
+            {/* Mandatory Output Status Badge + Analysis Source */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 text-xs font-medium text-amber-200">
-                <ClipboardCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>{result.statusLabel}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {displayResult.analysisSource === 'local_offline' ? (
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-sky-500/40 bg-sky-500/12 text-xs font-medium text-sky-200">
+                    <Cpu className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>{displayResult.statusLabel}</span>
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs font-medium text-amber-200">
+                    <ClipboardCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>{displayResult.statusLabel}</span>
+                  </div>
+                )}
+
+                {displayResult.analysisSource === 'local_offline' &&
+                  onRetryAnalysis &&
+                  !isReadOnlyGrace && (
+                    <button
+                      type="button"
+                      onClick={onRetryAnalysis}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] font-medium text-amber-200 transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Run AI Deep Review</span>
+                    </button>
+                  )}
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                 Input SHA-256:{' '}
-                {(result.analyzedInputSha256 || inputSha256).slice(0, 12)}…
+                {(displayResult.analyzedInputSha256 || inputSha256).slice(0, 12)}…
               </span>
             </div>
 
@@ -645,25 +814,25 @@ export function ResultsPane({
               <div className="bg-[#111722] px-3.5 py-3">
                 <p className="text-[11px] text-slate-400">Total Findings</p>
                 <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-50">
-                  {result.counts.total}
+                  {displayResult.counts.total}
                 </p>
               </div>
               <div className="bg-[#111722] px-3.5 py-3">
                 <p className="text-[11px] text-slate-400">Critical</p>
                 <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-red-400">
-                  {result.counts.critical}
+                  {displayResult.counts.critical}
                 </p>
               </div>
               <div className="bg-[#111722] px-3.5 py-3">
                 <p className="text-[11px] text-slate-400">Warning</p>
                 <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-amber-400">
-                  {result.counts.warning}
+                  {displayResult.counts.warning}
                 </p>
               </div>
               <div className="bg-[#111722] px-3.5 py-3">
                 <p className="text-[11px] text-slate-400">Info</p>
                 <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-sky-400">
-                  {result.counts.info}
+                  {displayResult.counts.info}
                 </p>
               </div>
               <div className="bg-[#111722] px-3.5 py-3 col-span-2 sm:col-span-1">
@@ -682,6 +851,9 @@ export function ResultsPane({
               </div>
             </div>
 
+            {/* Visual Breakdown Charts (Severity, Review Gate, Evidence Basis, ISA-18.2 Alarms) */}
+            <MetricsCharts result={displayResult} reviews={reviews} />
+
             {/* SIL / PL Uncertainty Warning */}
             <div className="p-3.5 rounded-lg border border-amber-500/30 bg-amber-500/8 flex items-start gap-3">
               <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -690,7 +862,7 @@ export function ResultsPane({
                   Safety Integrity & Uncertainty Boundary
                 </p>
                 <p className="text-slate-200 leading-relaxed">
-                  {result.safetyNotice}
+                  {displayResult.safetyNotice}
                 </p>
               </div>
             </div>
@@ -701,12 +873,12 @@ export function ResultsPane({
                 Technical Summary
               </h3>
               <p className="text-xs text-slate-300 leading-relaxed">
-                {result.summary}
+                {displayResult.summary}
               </p>
             </div>
 
             {/* Cross-Vendor Translator & Lock-In Analyzer */}
-            {(result.mode === 'cross_vendor' || result.translatedCode) && (
+            {(displayResult.mode === 'cross_vendor' || displayResult.translatedCode) && (
               <div className="space-y-3 pt-2 border-t border-slate-800/80">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="p-3.5 rounded-lg border border-slate-800 bg-[#111722] space-y-1.5">
@@ -715,18 +887,18 @@ export function ResultsPane({
                     </p>
                     <p
                       className={`text-lg font-semibold ${
-                        result.lockInReport.score === 'High'
+                        displayResult.lockInReport.score === 'High'
                           ? 'text-red-400'
-                          : result.lockInReport.score === 'Medium'
+                          : displayResult.lockInReport.score === 'Medium'
                             ? 'text-amber-300'
                             : 'text-emerald-400'
                       }`}
                     >
-                      {result.lockInReport.score} Lock-In
+                      {displayResult.lockInReport.score} Lock-In
                     </p>
-                    {result.lockInReport.dependencies.length > 0 && (
+                    {displayResult.lockInReport.dependencies.length > 0 && (
                       <ul className="text-xs text-slate-300 list-disc pl-4 space-y-0.5">
-                        {result.lockInReport.dependencies.map((dep, idx) => (
+                        {displayResult.lockInReport.dependencies.map((dep, idx) => (
                           <li key={idx}>{dep}</li>
                         ))}
                       </ul>
@@ -738,22 +910,49 @@ export function ResultsPane({
                       Estimated Migration Effort
                     </p>
                     <p className="text-sm font-semibold text-slate-100">
-                      {result.lockInReport.estimatedEffort}
+                      {displayResult.lockInReport.estimatedEffort}
                     </p>
-                    {result.sourceVendor && result.targetVendor && (
+                    {displayResult.sourceVendor && displayResult.targetVendor && (
                       <p className="text-xs text-slate-400">
-                        {result.sourceVendor} → {result.targetVendor}
+                        {displayResult.sourceVendor} → {displayResult.targetVendor}
                       </p>
                     )}
                   </div>
                 </div>
 
-                {result.translatedCode && (
+                {displayResult.translatedCode && (
                   <>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-semibold text-slate-100">
-                        Translated Logic Draft
-                      </h3>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold text-slate-100">
+                          Translated Logic Draft
+                        </h3>
+                        <div className="inline-flex rounded-md bg-[#111722] p-0.5 border border-slate-800 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setTranslationView('diff')}
+                            className={`px-2 py-0.5 rounded transition-colors ${
+                              translationView === 'diff'
+                                ? 'bg-slate-800 text-slate-100'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Side-by-Side Diff
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTranslationView('code')}
+                            className={`px-2 py-0.5 rounded transition-colors ${
+                              translationView === 'code'
+                                ? 'bg-slate-800 text-slate-100'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Target Code
+                          </button>
+                        </div>
+                      </div>
+
                       <button
                         type="button"
                         disabled={!isReadOnlyGrace && unresolvedHighRiskCount > 0}
@@ -763,7 +962,7 @@ export function ResultsPane({
                             return;
                           }
                           await navigator.clipboard.writeText(
-                            result.translatedCode || ''
+                            displayResult.translatedCode || ''
                           );
                           setCopiedTranslation(true);
                           setTimeout(() => setCopiedTranslation(false), 1800);
@@ -793,19 +992,28 @@ export function ResultsPane({
                       </button>
                     </div>
 
-                    <pre className="p-3.5 rounded-lg border border-slate-800 bg-[#080B10] font-mono text-xs leading-6 text-slate-100 overflow-x-auto">
-                      <code>{result.translatedCode}</code>
-                    </pre>
+                    {translationView === 'diff' && originalLogicFile ? (
+                      <DiffCodeViewer
+                        leftLabel={`${originalLogicFile.name} (${displayResult.sourceVendor || 'source'})`}
+                        rightLabel={`Translated (${displayResult.targetVendor || 'target'})`}
+                        leftCode={originalLogicFile.content}
+                        rightCode={displayResult.translatedCode}
+                      />
+                    ) : (
+                      <pre className="p-3.5 rounded-lg border border-slate-800 bg-[#080B10] font-mono text-xs leading-6 text-slate-100 overflow-x-auto">
+                        <code>{displayResult.translatedCode}</code>
+                      </pre>
+                    )}
                   </>
                 )}
 
-                {result.dialectNotes && result.dialectNotes.length > 0 && (
+                {displayResult.dialectNotes && displayResult.dialectNotes.length > 0 && (
                   <div className="space-y-1.5">
                     <h4 className="text-xs font-semibold text-slate-300">
                       Dialect & Porting Notes
                     </h4>
                     <ul className="space-y-1 text-xs text-slate-300 list-disc pl-4">
-                      {result.dialectNotes.map((note, idx) => (
+                      {displayResult.dialectNotes.map((note, idx) => (
                         <li key={idx} className="leading-relaxed">
                           {note}
                         </li>
@@ -814,8 +1022,8 @@ export function ResultsPane({
                   </div>
                 )}
 
-                {result.instructionMappings &&
-                  result.instructionMappings.length > 0 && (
+                {displayResult.instructionMappings &&
+                  displayResult.instructionMappings.length > 0 && (
                     <div className="overflow-x-auto rounded-lg border border-slate-800">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[#111722] text-slate-300 border-b border-slate-800">
@@ -826,7 +1034,7 @@ export function ResultsPane({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/80 bg-[#0E131B]">
-                          {result.instructionMappings.map((m, i) => (
+                          {displayResult.instructionMappings.map((m, i) => (
                             <tr key={i}>
                               <td className="px-3 py-2 font-mono text-slate-200 whitespace-nowrap">
                                 {m.sourceInstruction}
@@ -847,24 +1055,28 @@ export function ResultsPane({
             )}
 
             {/* Offline Troubleshooter Output */}
-            {result.troubleshooter && (
+            {displayResult.troubleshooter && (
               <div className="space-y-4 pt-2 border-t border-slate-800/80">
                 <div className="p-4 rounded-lg border border-slate-800 bg-[#111722] space-y-2">
                   <h3 className="text-sm font-semibold text-slate-100">
                     Probable Line-Stop Cause
                   </h3>
                   <p className="text-xs text-slate-200 leading-relaxed">
-                    {result.troubleshooter.probableCause}
+                    {displayResult.troubleshooter.probableCause}
                   </p>
-                  {result.troubleshooter.citedLocations.length > 0 && (
+                  {displayResult.troubleshooter.citedLocations.length > 0 && (
                     <div className="pt-1 flex flex-wrap gap-1.5">
-                      {result.troubleshooter.citedLocations.map((loc, idx) => (
-                        <span
+                      {displayResult.troubleshooter.citedLocations.map((loc, idx) => (
+                        <button
                           key={idx}
-                          className="px-2 py-0.5 rounded border border-slate-700 bg-[#0B0E14] font-mono text-[11px] text-amber-300"
+                          type="button"
+                          onClick={() => onJumpToCitation(loc)}
+                          title="Jump to this citation in Source Artifacts"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700 hover:border-amber-500/50 bg-[#0B0E14] font-mono text-[11px] text-amber-300 hover:text-amber-200 transition-colors"
                         >
-                          {loc}
-                        </span>
+                          <LocateFixed className="w-3 h-3 shrink-0" />
+                          <span>{loc}</span>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -876,7 +1088,7 @@ export function ResultsPane({
                       What to Check First
                     </h4>
                     <ol className="space-y-1.5 text-xs text-slate-200 list-decimal pl-4">
-                      {result.troubleshooter.whatToCheckFirst.map((item, idx) => (
+                      {displayResult.troubleshooter.whatToCheckFirst.map((item, idx) => (
                         <li key={idx} className="leading-relaxed">
                           {item}
                         </li>
@@ -889,7 +1101,7 @@ export function ResultsPane({
                       What Was NOT Checked
                     </h4>
                     <ul className="space-y-1.5 text-xs text-slate-300 list-disc pl-4">
-                      {result.troubleshooter.whatWasNotChecked.map((item, idx) => (
+                      {displayResult.troubleshooter.whatWasNotChecked.map((item, idx) => (
                         <li key={idx} className="leading-relaxed">
                           {item}
                         </li>
@@ -898,7 +1110,7 @@ export function ResultsPane({
                   </div>
                 </div>
 
-                {result.troubleshooter.timelineCorrelation.length > 0 && (
+                {displayResult.troubleshooter.timelineCorrelation.length > 0 && (
                   <div className="overflow-x-auto rounded-lg border border-slate-800">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-[#111722] text-slate-300 border-b border-slate-800">
@@ -913,7 +1125,7 @@ export function ResultsPane({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/80 bg-[#0E131B]">
-                        {result.troubleshooter.timelineCorrelation.map(
+                        {displayResult.troubleshooter.timelineCorrelation.map(
                           (row, i) => (
                             <tr key={i} className="align-top">
                               <td className="px-3 py-2 font-mono tabular-nums text-slate-300 whitespace-nowrap">
@@ -936,18 +1148,18 @@ export function ResultsPane({
             )}
 
             {/* SOP, FDS & Scenario Test Plan Output */}
-            {result.sopFds && (
+            {displayResult.sopFds && (
               <div className="space-y-4 pt-2 border-t border-slate-800/80">
                 <div>
                   <h3 className="text-sm font-semibold text-slate-100">
                     FDS & Control Narrative Summary
                   </h3>
                   <p className="mt-1 text-xs text-slate-300 leading-relaxed">
-                    {result.sopFds.systemOverview}
+                    {displayResult.sopFds.systemOverview}
                   </p>
                 </div>
 
-                {result.sopFds.scenarioTestPlan.length > 0 && (
+                {displayResult.sopFds.scenarioTestPlan.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-slate-200">
@@ -975,7 +1187,7 @@ export function ResultsPane({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/80 bg-[#0E131B]">
-                          {result.sopFds.scenarioTestPlan.map((row, i) => (
+                          {displayResult.sopFds.scenarioTestPlan.map((row, i) => (
                             <tr key={i} className="align-top">
                               <td className="px-3 py-2.5 font-mono text-amber-300 whitespace-nowrap">
                                 {row.scenarioId}
@@ -1000,13 +1212,13 @@ export function ResultsPane({
                   </div>
                 )}
 
-                {result.sopFds.commissioningChecklist.length > 0 && (
+                {displayResult.sopFds.commissioningChecklist.length > 0 && (
                   <div className="space-y-2">
                     <h4 className="text-xs font-semibold text-slate-200">
                       Commissioning Checklist
                     </h4>
                     <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800 bg-[#101620]">
-                      {result.sopFds.commissioningChecklist.map((item, idx) => {
+                      {displayResult.sopFds.commissioningChecklist.map((item, idx) => {
                         const checked = Boolean(checkedSteps[idx]);
                         return (
                           <label
@@ -1057,7 +1269,7 @@ export function ResultsPane({
                   </div>
                 )}
 
-                {result.sopFds.troubleshootingGuide.length > 0 && (
+                {displayResult.sopFds.troubleshootingGuide.length > 0 && (
                   <div className="space-y-2">
                     <h4 className="text-xs font-semibold text-slate-200">
                       Operator Troubleshooting Guide
@@ -1079,7 +1291,7 @@ export function ResultsPane({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/80 bg-[#0E131B]">
-                          {result.sopFds.troubleshootingGuide.map((row, i) => (
+                          {displayResult.sopFds.troubleshootingGuide.map((row, i) => (
                             <tr key={i} className="align-top">
                               <td className="px-3 py-2.5 font-medium text-slate-100">
                                 {row.symptom}

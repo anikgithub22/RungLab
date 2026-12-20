@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HistoryDrawer } from './components/HistoryDrawer';
 import { InputPane } from './components/InputPane';
 import { LicenseModal } from './components/LicenseModal';
 import { ResultsPane } from './components/ResultsPane';
@@ -22,12 +23,24 @@ import type {
   SampleProject,
   SanitizationResult,
   SanitizerSettings,
+  SavedHistoryEntry,
   SopFocus,
   ToolMode,
   UploadedImage,
   VendorPlatform,
 } from './types/workbench';
+import { parseLineCitation } from './utils/citations';
 import { computeInputSha256 } from './utils/hash';
+import {
+  appendHistoryEntry,
+  clearHistory,
+  deleteHistoryEntry,
+  loadHistory,
+  loadPersistedSession,
+  parseImportedDecisionsLog,
+  savePersistedSession,
+} from './utils/historyStorage';
+import { runOfflineDeterministicAnalysis } from './utils/offlineAnalyzer';
 import { runSafetyLogicGuard } from './utils/safetyGuard';
 import { sanitizeEngineeringText } from './utils/sanitizer';
 
@@ -76,10 +89,19 @@ export default function App() {
   const [inputSha256, setInputSha256] = useState<string>('');
   const [resultsByMode, setResultsByMode] = useState<
     Partial<Record<ToolMode, AnalysisResponse>>
-  >({});
+  >(() => loadPersistedSession().resultsByMode);
   const [reviewsByMode, setReviewsByMode] = useState<
     Partial<Record<ToolMode, Record<string, FindingReviewState>>>
-  >({});
+  >(() => loadPersistedSession().reviewsByMode);
+  const [history, setHistory] = useState<SavedHistoryEntry[]>(() =>
+    loadHistory()
+  );
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [highlightedCitation, setHighlightedCitation] = useState<{
+    fileId: string;
+    lineNumber: number;
+    token: number;
+  } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -110,6 +132,10 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    savePersistedSession({ resultsByMode, reviewsByMode });
+  }, [resultsByMode, reviewsByMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -313,6 +339,125 @@ export default function App() {
     setLicenseStatus(refreshed);
   };
 
+  const handleJumpToCitation = (location: string) => {
+    const parsed = parseLineCitation(location, files);
+    if (!parsed.fileId || !parsed.lineNumber) return;
+    setActiveFileId(parsed.fileId);
+    setHighlightedCitation({
+      fileId: parsed.fileId,
+      lineNumber: parsed.lineNumber,
+      token: Date.now(),
+    });
+  };
+
+  const handleLoadHistoryEntry = (entry: SavedHistoryEntry) => {
+    setActiveMode(entry.mode);
+    setError(null);
+    setResultsByMode((prev) => ({
+      ...prev,
+      [entry.mode]: entry.result,
+    }));
+    setReviewsByMode((prev) => ({
+      ...prev,
+      [entry.mode]: entry.reviews,
+    }));
+  };
+
+  const handleImportDecisionsLog = (
+    rawJson: string
+  ): { ok: boolean; error?: string } => {
+    const parsed = parseImportedDecisionsLog(rawJson);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+    const { mode, sourceName: importedSource, inputSha256: sha, result, reviews } =
+      parsed.data;
+    setActiveMode(mode);
+    setError(null);
+    setResultsByMode((prev) => ({
+      ...prev,
+      [mode]: result,
+    }));
+    setReviewsByMode((prev) => ({
+      ...prev,
+      [mode]: reviews,
+    }));
+    setHistory((prev) =>
+      appendHistoryEntry(prev, {
+        mode,
+        sourceName: importedSource,
+        inputSha256: sha,
+        analysisSource: result.analysisSource ?? 'ai_backend',
+        result,
+        reviews,
+      })
+    );
+    return { ok: true };
+  };
+
+  const handleRunOfflineScan = async () => {
+    setError(null);
+    try {
+      const originalSha256 = await computeInputSha256(files, uploadedImages);
+      const guardResult = runSafetyLogicGuard(files);
+      const scanFiles = guardResult.processedFiles.filter(
+        (f) => f.content.trim().length > 0
+      );
+
+      if (scanFiles.length === 0) {
+        throw new Error(
+          'No non-safety text artifacts remain to scan locally. Add standard ST/XML/CSV content.'
+        );
+      }
+
+      const offlineResult: AnalysisResponse = {
+        ...runOfflineDeterministicAnalysis({
+          mode: activeMode,
+          files,
+          safetyGuard: guardResult,
+          sourceVendor,
+          targetVendor,
+          sopFocus,
+        }),
+        analyzedInputSha256: originalSha256,
+      };
+
+      const initialReviews: Record<string, FindingReviewState> = {};
+      for (const finding of offlineResult.findings) {
+        initialReviews[finding.id] = {
+          status: 'open',
+          note: '',
+          updatedAt: '',
+        };
+      }
+
+      setResultsByMode((prev) => ({
+        ...prev,
+        [activeMode]: offlineResult,
+      }));
+      setReviewsByMode((prev) => ({
+        ...prev,
+        [activeMode]: initialReviews,
+      }));
+      const sourceLabel =
+        files.map((f) => f.name).filter(Boolean).join(' + ') || 'input';
+      setHistory((prev) =>
+        appendHistoryEntry(prev, {
+          mode: activeMode,
+          sourceName: sourceLabel,
+          inputSha256: originalSha256,
+          analysisSource: 'local_offline',
+          result: offlineResult,
+          reviews: initialReviews,
+        })
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to complete offline scan.'
+      );
+    }
+  };
+
   const handleRunAnalysis = async () => {
     if (licenseStatus.isReadOnlyGrace) {
       setLicenseModalOpen(true);
@@ -396,8 +541,9 @@ export default function App() {
         );
       }
 
-      const parsed = {
+      const parsed: AnalysisResponse = {
         ...(data as unknown as AnalysisResponse),
+        analysisSource: 'ai_backend',
         analyzedInputSha256: originalSha256,
       };
       setResultsByMode((prev) => ({
@@ -417,6 +563,20 @@ export default function App() {
         ...prev,
         [activeMode]: initialReviews,
       }));
+      const sourceLabel =
+        files.map((f) => f.name).filter(Boolean).join(' + ') ||
+        uploadedImages[0]?.name ||
+        'input';
+      setHistory((prev) =>
+        appendHistoryEntry(prev, {
+          mode: activeMode,
+          sourceName: sourceLabel,
+          inputSha256: originalSha256,
+          analysisSource: 'ai_backend',
+          result: parsed,
+          reviews: initialReviews,
+        })
+      );
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : 'Unable to complete analysis.'
@@ -443,6 +603,8 @@ export default function App() {
         inputSha256={inputSha256}
         licenseStatus={licenseStatus}
         onOpenLicenseModal={() => setLicenseModalOpen(true)}
+        historyCount={history.length}
+        onOpenHistory={() => setHistoryDrawerOpen(true)}
       />
 
       <div className="flex-1 flex min-h-0 lg:overflow-hidden">
@@ -482,6 +644,8 @@ export default function App() {
             onChangeSopFocus={setSopFocus}
             isAnalyzing={isAnalyzing}
             onRunAnalysis={handleRunAnalysis}
+            onRunOfflineScan={handleRunOfflineScan}
+            highlightedCitation={highlightedCitation}
             isReadOnlyGrace={licenseStatus.isReadOnlyGrace}
             onOpenLicenseModal={() => setLicenseModalOpen(true)}
           />
@@ -497,6 +661,9 @@ export default function App() {
             onUpdateReview={handleUpdateReview}
             onResetReviews={handleResetReviews}
             safetyGuard={safetyGuard}
+            files={files}
+            redactedEntries={sanitizationSummary.redactedEntries}
+            onJumpToCitation={handleJumpToCitation}
             isReadOnlyGrace={licenseStatus.isReadOnlyGrace}
             onOpenLicenseModal={() => setLicenseModalOpen(true)}
             onRetryAnalysis={handleRunAnalysis}
@@ -509,6 +676,16 @@ export default function App() {
           Read-only engineering aid. Never connects to live PLCs or devices. Source-Available Commercial Evaluation License (LICENSE-COMMERCIAL.md) · Attributions in NOTICE.md.
         </span>
       </footer>
+
+      <HistoryDrawer
+        isOpen={historyDrawerOpen}
+        onClose={() => setHistoryDrawerOpen(false)}
+        entries={history}
+        onLoadEntry={handleLoadHistoryEntry}
+        onDeleteEntry={(id) => setHistory((prev) => deleteHistoryEntry(prev, id))}
+        onClearAll={() => setHistory(clearHistory())}
+        onImportDecisionsLog={handleImportDecisionsLog}
+      />
 
       <LicenseModal
         isOpen={licenseModalOpen}

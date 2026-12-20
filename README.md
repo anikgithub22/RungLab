@@ -2,9 +2,9 @@
 
 **Offline-first, read-only AI engineering workbench for PLC, HMI/SCADA, and controls engineers.**
 
-[Try Free for 30 Days](#try-free-for-30-days-source-available) • [Download Local Release](../../releases) • [Buy Premium License](https://runglab.example.com/pricing)
+[Try Free for 30 Days](#try-free-for-30-days-source-available) • [Download Local Release](../../releases) • [Buy Premium License](https://runglab.dev/pricing) • [Licensing Admin Guide](./LICENSING-ADMIN-GUIDE.md)
 
-> **Safety Boundary:** RungLab never connects to, polls, or writes to live PLCs, fieldbuses, or production equipment. All outputs are labeled **"AI-traced draft — not simulated or hardware-tested"** and must be reviewed and commissioned in the vendor IDE by a qualified controls or functional-safety engineer.
+> **Safety Boundary:** RungLab never connects to, polls, or writes to live PLCs, fieldbuses, or production equipment. Local scans are labeled **"Local deterministic scan — offline, not simulated or hardware-tested"** and AI outputs are labeled **"AI-traced draft — not simulated or hardware-tested"**. All outputs must be reviewed and commissioned in the vendor IDE by a qualified controls or functional-safety engineer.
 
 ---
 
@@ -17,22 +17,29 @@ git clone https://github.com/<your-username>/runglab.git
 cd runglab
 npm install
 cp .env.example .env
-# Set GEMINI_API_KEY in .env
+# Set GEMINI_API_KEY in .env (optional if using only Local Offline Scan)
 npm run dev
 ```
 
-After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—previously generated findings, source artifacts, and `decisions.log` audit trails remain readable while new AI analyses, translations, and `.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RLPREM1` offline activation tokens generated via `npm run license:keygen` and `npm run license:sign` and verified locally without internet access.)*
+After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—the deterministic **Local Offline Scan**, previously saved review history, source artifacts, and `decisions.log` audit trails remain accessible while new AI analyses, translations, and `.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RLPREM1` offline activation tokens generated via `npm run license:keygen` and `npm run license:sign` and verified locally without internet access.)*
 
 ---
 
 ## What RungLab Does
 
-- **Logic & Fault Reviewer:** Catch interlock flaws, divide-by-zero risks, scan-order traps, double-coil writes, and missing edge triggers in ST, `.L5X`, SimaticML `.xml`, PLCopen XML, TwinCAT `.TcPOU`, or ladder screenshots.
+- **Dual Engine — Local Offline Scan + AI Deep Review:** Run instant, zero-API deterministic checks in the browser (works offline and in Read-Only Grace Mode), or run deep Gemini-powered engineering reviews strictly through your backend `/api/analyze` route.
+- **Logic & Fault Reviewer:** Catch interlock flaws, divide-by-zero risks, latches never cleared, double-coil writes, conditional timers, missing edge triggers, and scan-order traps in ST, `.L5X`, SimaticML `.xml`, PLCopen XML, TwinCAT `.TcPOU`, or ladder screenshots.
 - **Tag & I/O Auditor:** Detect duplicate physical addresses, orphaned tags, missing descriptions, and naming inconsistencies in CSV/XML tag exports.
-- **HMI & Alarm Rationalizer:** Audit HMI screenshots and alarm history CSVs against ISA-101 and ISA-18.2 (chattering, floods, non-actionable messages).
-- **Cross-Vendor Translator & Lock-In Analyzer:** Convert between Allen-Bradley Logix, Siemens S7-1500 SCL, CODESYS, TwinCAT, and OpenPLC with migration effort & lock-in scoring.
+- **HMI & Alarm Rationalizer:** Audit HMI screenshots and alarm history CSVs against ISA-101 and ISA-18.2 with visual priority distributions, peak 10-minute flood rate, zero-delay/deadband counts, auto-ack flags, and chattering tag lists.
+- **Cross-Vendor Translator & Lock-In Analyzer:** Convert between Allen-Bradley Logix, Siemens S7-1500 SCL, CODESYS, TwinCAT, and OpenPLC with migration effort, lock-in scoring, and a side-by-side line-numbered diff viewer.
 - **Offline Troubleshooter:** Correlate exported alarm/historian CSVs with PLC logic to trace probable line stops (`What to check first` & `What was NOT checked`).
 - **SOP, FDS & Test Plan Generator:** Draft commissioning checklists and scenario-based offline test tables.
+- **Workspace Productivity & Trust:**
+  - Clickable finding citations that switch file tabs and highlight the exact source line in the editor.
+  - Side-by-side line-numbered diff viewer for translated code and suggested finding fixes.
+  - Visual severity, review-gate progress, evidence-basis, and ISA-18.2 alarm charts.
+  - Purely client-side **De-sanitization toggle** to restore `[REDACTED_*]` / `SITE1_` placeholders when viewing or exporting local fixes (never sent to any backend).
+  - Persistent **Saved Review History** in browser `localStorage` with one-click snapshot reload and **`decisions.log` JSON import**.
 - **Hard Client-Side Safety Logic Guard:** Automatically detects and excludes safety-rated POUs (`Class="Safety"`, GuardLogix, Siemens F-blocks, PLCopen `SF_*`, TwinSAFE) prior to AI requests.
 - **Client-Side Privacy Sanitizer:** Redacts IPs/CIDR/MACs, emails, plant names, and user-defined tag prefixes in the browser *before* any payload leaves the workstation.
 - **Human Review Gate & `decisions.log`:** Export locks whenever any `CRITICAL` finding remains `OPEN`; audit logs record the input SHA-256 fingerprint, finding IDs, Approve/Reject decisions, timestamps, and engineer notes.
@@ -53,7 +60,9 @@ Append `?simulateExpired=true` to the app URL (e.g. `http://localhost:3000/?simu
 
 ---
 
-## Licensing & Attribution
+## Licensing, Admin Guide & Attribution
 
 - Licensed under [LICENSE-COMMERCIAL.md](./LICENSE-COMMERCIAL.md) (Source-Available 30-day free local evaluation; RungLab Premium license required after 30 days).
+- Maintainers issuing licenses or configuring checkout: see [LICENSING-ADMIN-GUIDE.md](./LICENSING-ADMIN-GUIDE.md).
 - See [NOTICE.md](./NOTICE.md) for MIT attribution to `rungstone` and open-source runtime dependencies.
+

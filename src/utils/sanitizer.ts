@@ -188,3 +188,26 @@ export function sanitizeEngineeringText(
     redactedEntries: Array.from(entryMap.values()),
   };
 }
+
+/**
+ * Restores redacted placeholders back to their original local strings
+ * purely in the browser for viewing or exporting usable vendor IDE fixes.
+ * Never call this before sending payloads to backend APIs.
+ */
+export function desanitizeEngineeringText(
+  text: string,
+  entries: RedactedEntry[]
+): string {
+  if (!text || entries.length === 0) return text;
+  let output = text;
+  // Restore longest placeholders first to avoid partial overlap
+  const sorted = [...entries].sort(
+    (a, b) => b.placeholder.length - a.placeholder.length
+  );
+  for (const entry of sorted) {
+    if (!entry.placeholder || !entry.original) continue;
+    output = output.split(entry.placeholder).join(entry.original);
+  }
+  return output;
+}
+
