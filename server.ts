@@ -605,6 +605,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "object-src 'none'; base-uri 'self'; form-action 'self'"
+  );
   const proto = String(req.headers['x-forwarded-proto'] || '')
     .split(',')[0]
     .trim()
@@ -763,14 +767,72 @@ async function readLicenseDiskFile(): Promise<LicenseDiskFile> {
   }
 }
 
+function maskLicenseKey(key: string): string {
+  const trimmed = key.trim();
+  if (trimmed.length <= 4) return '••••';
+  return `••••••••-${trimmed.slice(-4)}`;
+}
+
+function maskCustomerEmail(email?: string): string | undefined {
+  if (!email || typeof email !== 'string') return undefined;
+  const trimmed = email.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0 || atIdx === trimmed.length - 1) return undefined;
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  return `${local.slice(0, 1)}***@${domain}`;
+}
+
+function sanitizeLicenseForResponse(
+  license?: ServerActiveLicenseRecord | null
+): ServerActiveLicenseRecord | null {
+  if (!isLicenseRecordActive(license) || !license) return null;
+  return {
+    licenseKey: maskLicenseKey(license.licenseKey),
+    plan: license.plan,
+    mode: license.mode,
+    ...(license.provider ? { provider: license.provider } : {}),
+    ...(license.customerEmail
+      ? { customerEmail: maskCustomerEmail(license.customerEmail) }
+      : {}),
+    activatedAt: license.activatedAt,
+    expiresAt: license.expiresAt ?? null,
+  };
+}
+
+function isAuthorizedAdminDeactivation(req: express.Request): boolean {
+  const configuredToken = (process.env.RUNGLAB_ADMIN_TOKEN || '').trim();
+  if (configuredToken) {
+    const provided = String(req.headers['x-runglab-admin-token'] || '');
+    const expectedBuf = Buffer.from(configuredToken, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (expectedBuf.length !== providedBuf.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    const remote = String(req.socket.remoteAddress || '').trim();
+    return (
+      remote === '127.0.0.1' ||
+      remote === '::1' ||
+      remote === '::ffff:127.0.0.1'
+    );
+  }
+
+  return true;
+}
+
 async function writeLicenseDiskFile(data: LicenseDiskFile): Promise<void> {
   try {
-    await fs.mkdir(LICENSE_DATA_DIR, { recursive: true });
+    await fs.mkdir(LICENSE_DATA_DIR, { recursive: true, mode: 0o700 });
     await fs.writeFile(
       LICENSE_FILE_PATH,
       JSON.stringify({ ...data, updatedAt: new Date().toISOString() }, null, 2),
-      'utf8'
+      { encoding: 'utf8', mode: 0o600 }
     );
+    await fs.chmod(LICENSE_FILE_PATH, 0o600).catch(() => {});
   } catch {
     // Gracefully ignore in read-only or ephemeral container filesystems
   }
@@ -1094,12 +1156,9 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/license/state', licenseStateRateLimiter, async (_req, res) => {
   const disk = await readLicenseDiskFile();
   const validTrial = isValidTrialRecordServer(disk.trial) ? disk.trial : null;
-  const activeLicense = isLicenseRecordActive(disk.license)
-    ? disk.license
-    : null;
   res.json({
     trial: validTrial,
-    license: activeLicense,
+    license: sanitizeLicenseForResponse(disk.license),
   });
 });
 
@@ -1135,7 +1194,7 @@ app.post('/api/license/state', licenseStateRateLimiter, async (req, res) => {
 
   return res.json({
     trial: reconciled,
-    license: isLicenseRecordActive(disk.license) ? disk.license : null,
+    license: sanitizeLicenseForResponse(disk.license),
   });
 });
 
@@ -1188,10 +1247,19 @@ app.post('/api/verify-license', verifyLicenseRateLimiter, async (req, res) => {
     license: result.license,
   });
 
-  return res.json(result);
+  return res.json({
+    valid: result.valid,
+    message: result.message,
+    license: sanitizeLicenseForResponse(result.license),
+  });
 });
 
-app.delete('/api/license/active', licenseStateRateLimiter, async (_req, res) => {
+app.delete('/api/license/active', licenseStateRateLimiter, async (req, res) => {
+  if (!isAuthorizedAdminDeactivation(req)) {
+    return res.status(403).json({
+      error: 'License deactivation requires local access or a valid admin token.',
+    });
+  }
   const disk = await readLicenseDiskFile();
   await writeLicenseDiskFile({
     trial: disk.trial ?? null,
