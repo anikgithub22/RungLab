@@ -2,7 +2,7 @@
 
 **Offline-first, read-only AI engineering workbench for PLC, HMI/SCADA, and controls engineers.**
 
-[Try Free for 30 Days](#try-free-for-30-days-source-available) • [Download Local Release](../../releases) • [Buy Premium License](https://runglab.dev/pricing) • [Licensing Admin Guide](./LICENSING-ADMIN-GUIDE.md)
+[Try Free for 30 Days](#try-free-for-30-days-source-available) • [GitHub](https://github.com/anikgithub22/RungLab) • [Download Local Release](https://github.com/anikgithub22/RungLab/releases) • [Buy Premium License](https://runglab.dev/pricing) • [Licensing Admin Guide](./LICENSING-ADMIN-GUIDE.md)
 
 > **Safety Boundary:** RungLab never connects to, polls, or writes to live PLCs, fieldbuses, or production equipment. Local scans are labeled **"Local deterministic scan — offline, not simulated or hardware-tested"** and AI outputs are labeled **"AI-traced draft — not simulated or hardware-tested"**. All outputs must be reviewed and commissioned in the vendor IDE by a qualified controls or functional-safety engineer.
 
@@ -13,15 +13,15 @@
 The full source code is open for inspection and security auditing right here on GitHub. Clone or download it, run it locally on your own workstation for **30 days free**, and activate a **RungLab Premium** key when you are ready to continue.
 
 ```bash
-git clone https://github.com/<your-username>/runglab.git
-cd runglab
+git clone https://github.com/anikgithub22/RungLab.git
+cd RungLab
 npm install
 cp .env.example .env
 # Set GEMINI_API_KEY in .env (optional if using only Local Offline Scan)
 npm run dev
 ```
 
-After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—the deterministic **Local Offline Scan**, previously saved review history, source artifacts, and `decisions.log` audit trails remain accessible while new AI analyses, translations, and `.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RLPREM1` offline activation tokens generated via `npm run license:keygen` and `npm run license:sign` and verified locally without internet access.)*
+After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—the deterministic **Local Offline Scan**, previously saved review history, source artifacts, and `decisions.log` audit trails remain accessible while new AI analyses, translations, and `.pdf`/`.md`/`.csv` report exports require activation. *(Air-gapped plant laptop? Premium supports ECDSA-signed `RLPREM1` offline activation tokens generated via `npm run license:keygen` and `npm run license:sign` and verified locally without internet access.)*
 
 ---
 
@@ -35,13 +35,17 @@ After 30 days without a Premium key, RungLab enters **Read-Only Grace Mode**—t
 - **Offline Troubleshooter:** Correlate exported alarm/historian CSVs with PLC logic to trace probable line stops (`What to check first` & `What was NOT checked`).
 - **SOP, FDS & Test Plan Generator:** Draft commissioning checklists and scenario-based offline test tables.
 - **Workspace Productivity & Trust:**
+  - Built-in **Quick-Start Guide** modal (plus a dismissible welcome banner) for new users explaining what RungLab does and how to run reviews.
+  - **Tag Watchlist & Cross-File Search Sidebar** docked on the right to pin critical tags, mine candidate tags (excluding IEC keywords), filter references (`write`, `read`, `decl`, `csv`, `comment`), and click any hit to jump straight to the source line.
   - Clickable finding citations that switch file tabs and highlight the exact source line in the editor.
   - Side-by-side line-numbered diff viewer for translated code and suggested finding fixes.
   - Visual severity, review-gate progress, evidence-basis, and ISA-18.2 alarm charts.
   - Purely client-side **De-sanitization toggle** to restore `[REDACTED_*]` / `SITE1_` placeholders when viewing or exporting local fixes (never sent to any backend).
-  - Persistent **Saved Review History** in browser `localStorage` with one-click snapshot reload and **`decisions.log` JSON import**.
-- **Hard Client-Side Safety Logic Guard:** Automatically detects and excludes safety-rated POUs (`Class="Safety"`, GuardLogix, Siemens F-blocks, PLCopen `SF_*`, TwinSAFE) prior to AI requests.
+  - Persistent **Saved Review History** in browser `localStorage` with one-click snapshot reload and bounded **`decisions.log` JSON import** (5 MB / 1,000-entry safety cap).
+  - **Audit-Ready Exports:** Export formatted **PDF reports (`.pdf`)**, **Markdown reports (`.md`)**, **formula-safe CSVs (`.csv`)**, and structured **`decisions.log` JSON** audit trails.
+- **Safety Logic Guard (Client & Server):** Automatically detects and excludes safety-rated POUs (`Class="Safety"`, GuardLogix, Siemens F-blocks, PLCopen `SF_*`, TwinSAFE) both in the browser and inside `POST /api/analyze` so direct API calls cannot bypass the boundary.
 - **Client-Side Privacy Sanitizer:** Redacts IPs/CIDR/MACs, emails, plant names, and user-defined tag prefixes in the browser *before* any payload leaves the workstation.
+- **Security Hardening:** Includes per-client rate limiting on `/api/analyze`, `/api/verify-license`, and `/api/license/state`; strict cross-origin protection on mutating routes; browser hardening headers (`nosniff`, `Referrer-Policy`, `Permissions-Policy`, HTTPS HSTS); constant-time trial checksum checks with future-timestamp rejection; strict artifact/image/key allowlists and size caps; 10-second timeouts on external license checks; sanitized error responses; spreadsheet-formula-safe CSV exports; `http:`/`https:`-only checkout URLs; and regex-escaped bounded tag searches.
 - **Human Review Gate & `decisions.log`:** Export locks whenever any `CRITICAL` finding remains `OPEN`; audit logs record the input SHA-256 fingerprint, finding IDs, Approve/Reject decisions, timestamps, and engineer notes.
 
 ---
