@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { BookOpen, X } from 'lucide-react';
+import { GuideModal } from './components/GuideModal';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { InputPane } from './components/InputPane';
 import { LicenseModal } from './components/LicenseModal';
 import { ResultsPane } from './components/ResultsPane';
 import { Sidebar } from './components/Sidebar';
+import { TagWatchlistSidebar } from './components/TagWatchlistSidebar';
 import { TopBar } from './components/TopBar';
 import { SAMPLE_PROJECTS } from './data/sampleProjects';
 import {
@@ -97,6 +100,27 @@ export default function App() {
     loadHistory()
   );
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const [watchlist, setWatchlist] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('runglab.watchlist.v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [guideModalOpen, setGuideModalOpen] = useState(false);
+  const [showIntroBanner, setShowIntroBanner] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('runglab.guide.dismissed.v1') !== 'true';
+    } catch {
+      return true;
+    }
+  });
   const [highlightedCitation, setHighlightedCitation] = useState<{
     fileId: string;
     lineNumber: number;
@@ -136,6 +160,14 @@ export default function App() {
   useEffect(() => {
     savePersistedSession({ resultsByMode, reviewsByMode });
   }, [resultsByMode, reviewsByMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('runglab.watchlist.v1', JSON.stringify(watchlist));
+    } catch {
+      // ignore quota/storage errors
+    }
+  }, [watchlist]);
 
   useEffect(() => {
     let cancelled = false;
@@ -339,15 +371,33 @@ export default function App() {
     setLicenseStatus(refreshed);
   };
 
+  const handleJumpToLine = (fileId: string, lineNumber: number) => {
+    setActiveFileId(fileId);
+    setHighlightedCitation({
+      fileId,
+      lineNumber,
+      token: Date.now(),
+    });
+  };
+
   const handleJumpToCitation = (location: string) => {
     const parsed = parseLineCitation(location, files);
     if (!parsed.fileId || !parsed.lineNumber) return;
-    setActiveFileId(parsed.fileId);
-    setHighlightedCitation({
-      fileId: parsed.fileId,
-      lineNumber: parsed.lineNumber,
-      token: Date.now(),
-    });
+    handleJumpToLine(parsed.fileId, parsed.lineNumber);
+  };
+
+  const handleAddWatchTag = (rawTag: string) => {
+    const tag = rawTag.trim();
+    if (!tag) return;
+    setWatchlist((prev) =>
+      prev.some((t) => t.toLowerCase() === tag.toLowerCase())
+        ? prev
+        : [...prev, tag]
+    );
+  };
+
+  const handleRemoveWatchTag = (tag: string) => {
+    setWatchlist((prev) => prev.filter((t) => t !== tag));
   };
 
   const handleLoadHistoryEntry = (entry: SavedHistoryEntry) => {
@@ -605,7 +655,73 @@ export default function App() {
         onOpenLicenseModal={() => setLicenseModalOpen(true)}
         historyCount={history.length}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
+        onOpenGuide={() => setGuideModalOpen(true)}
+        watchlistCount={watchlist.length}
+        watchlistOpen={watchlistOpen}
+        onToggleWatchlist={() => setWatchlistOpen((prev) => !prev)}
       />
+
+      {/* Compact New-User Intro & Quick-Start Strip */}
+      {showIntroBanner && (
+        <div
+          role="region"
+          aria-label="About RungLab and Quick Start"
+          className="shrink-0 px-4 lg:px-5 py-2.5 border-b border-slate-800/80 bg-[#111722] flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0">
+            <div className="flex items-center gap-2 text-slate-100">
+              <BookOpen className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong className="font-semibold text-amber-300">RungLab</strong>{' '}
+                — Read-only offline workbench to review PLC logic, tags, alarms, translations &amp; SOPs (never connects to live PLCs).
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+              <span>
+                <span className="font-mono text-amber-400 font-semibold">1.</span> Pick a mode
+              </span>
+              <span className="text-slate-600" aria-hidden="true">→</span>
+              <span>
+                <span className="font-mono text-amber-400 font-semibold">2.</span> Drop files or Load Sample
+              </span>
+              <span className="text-slate-600" aria-hidden="true">→</span>
+              <span>
+                <span className="font-mono text-amber-400 font-semibold">3.</span> Run Offline Scan or AI Review
+              </span>
+              <span className="text-slate-600" aria-hidden="true">→</span>
+              <span>
+                <span className="font-mono text-amber-400 font-semibold">4.</span> Approve/Reject &amp; Export PDF/MD/CSV
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setGuideModalOpen(true)}
+              className="px-2.5 py-1 rounded-md border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/20 text-amber-200 font-medium text-[11px] whitespace-nowrap transition-colors"
+            >
+              Full Guide
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowIntroBanner(false);
+                try {
+                  localStorage.setItem('runglab.guide.dismissed.v1', 'true');
+                } catch {
+                  // ignore
+                }
+              }}
+              aria-label="Dismiss quick-start banner"
+              title="Dismiss (re-open anytime via Guide in top bar)"
+              className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 flex min-h-0 lg:overflow-hidden">
         <Sidebar
@@ -685,6 +801,31 @@ export default function App() {
         onDeleteEntry={(id) => setHistory((prev) => deleteHistoryEntry(prev, id))}
         onClearAll={() => setHistory(clearHistory())}
         onImportDecisionsLog={handleImportDecisionsLog}
+      />
+
+      <TagWatchlistSidebar
+        isOpen={watchlistOpen}
+        onClose={() => setWatchlistOpen(false)}
+        files={files}
+        watchlist={watchlist}
+        onAddTag={handleAddWatchTag}
+        onRemoveTag={handleRemoveWatchTag}
+        onClearWatchlist={() => setWatchlist([])}
+        onJumpToLine={handleJumpToLine}
+      />
+
+      <GuideModal
+        isOpen={guideModalOpen}
+        onClose={() => setGuideModalOpen(false)}
+        introBannerHidden={!showIntroBanner}
+        onShowIntroBanner={() => {
+          setShowIntroBanner(true);
+          try {
+            localStorage.removeItem('runglab.guide.dismissed.v1');
+          } catch {
+            // ignore
+          }
+        }}
       />
 
       <LicenseModal
