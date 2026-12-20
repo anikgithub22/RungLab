@@ -13,6 +13,7 @@ import {
   EyeOff,
   FileJson,
   FileSpreadsheet,
+  FileText,
   Info,
   LocateFixed,
   Lock,
@@ -46,6 +47,7 @@ import {
   sortFindings,
 } from '../utils/exporters';
 import { desanitizeEngineeringText } from '../utils/sanitizer';
+import { exportReportPdf } from '../utils/pdfExporter';
 import { DiffCodeViewer } from './DiffCodeViewer';
 import { MetricsCharts } from './MetricsCharts';
 
@@ -578,6 +580,40 @@ export function ResultsPane({
                 onOpenLicenseModal?.();
                 return;
               }
+              exportReportPdf(
+                displayResult,
+                sourceName,
+                inputSha256,
+                reviews,
+                safetyGuard
+              );
+            }}
+            title={
+              isReadOnlyGrace && displayResult
+                ? '30-day trial expired — upgrade to RungLab Premium to export PDF reports'
+                : reviewGateLocked && displayResult
+                  ? 'Resolve all CRITICAL findings before exporting PDF report'
+                  : 'Export formatted PDF engineering report'
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 bg-[#141A24] hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none text-xs font-medium text-slate-100 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {exportLocked && displayResult ? (
+              <Lock className="w-3.5 h-3.5 text-red-400" />
+            ) : (
+              <FileText className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            <span>Export PDF (.pdf)</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!displayResult || (!isReadOnlyGrace && unresolvedHighRiskCount > 0)}
+            onClick={() => {
+              if (!displayResult) return;
+              if (isReadOnlyGrace) {
+                onOpenLicenseModal?.();
+                return;
+              }
               exportReportMarkdown(displayResult, sourceName, inputSha256, reviews);
             }}
             title={
@@ -777,7 +813,7 @@ export function ResultsPane({
                       Read-Only Grace Mode — 30-Day Trial Expired
                     </p>
                     <p className="text-amber-100/80 leading-relaxed">
-                      Previously generated findings and Audit Log (decisions.log) remain readable. Export Report (.md/.csv), new AI reviews, and Cross-Vendor Translations require RungLab Premium.
+                      Previously generated findings and Audit Log (decisions.log) remain readable. Export Report (.pdf/.md/.csv), new AI reviews, and Cross-Vendor Translations require RungLab Premium.
                     </p>
                   </div>
                 </div>
@@ -803,7 +839,7 @@ export function ResultsPane({
                     Export Locked — {unresolvedHighRiskCount} Unresolved Critical Finding{unresolvedHighRiskCount === 1 ? '' : 's'}
                   </p>
                   <p className="text-red-200/85 leading-relaxed">
-                    Export of the final report (.md), findings (.csv), and translated code is disabled until every CRITICAL finding is reviewed (Approve or Reject) in the Review Gate below. You may still export the raw Audit Log (decisions.log).
+                    Export of the final report (.pdf/.md), findings (.csv), and translated code is disabled until every CRITICAL finding is reviewed (Approve or Reject) in the Review Gate below. You may still export the raw Audit Log (decisions.log).
                   </p>
                 </div>
               </div>
